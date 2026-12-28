@@ -359,10 +359,53 @@ fn test_switch_valid_fork() {
     }
 }
 
+#[track_caller]
+fn wait_for_valid_tip(shared: &SyncShared, block: &BlockView) {
+    let start = std::time::Instant::now();
+    let hash = block.hash();
+    loop {
+        let chain = shared.active_chain();
+        let tip = chain.tip_header();
+        // The verifier publishes the tip before clearing the temporary block status.
+        let status = chain.get_block_status(&hash);
+        if tip.hash() == hash && status == BlockStatus::BLOCK_VALID {
+            return;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "expected valid tip {hash} at {} (status {status:?}), got tip {} at {}",
+            block.number(),
+            tip.hash(),
+            tip.number()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[track_caller]
+fn assert_sync_relay_completed(
+    shared: &SyncShared,
+    expected: &BlockView,
+    sync: &MockProtocolContext,
+    relay: &MockProtocolContext,
+) {
+    let chain = shared.active_chain();
+    assert_eq!(chain.tip_header().hash(), expected.hash());
+    assert_eq!(
+        chain.get_block_status(&expected.hash()),
+        BlockStatus::BLOCK_VALID
+    );
+    assert_eq!(
+        shared.state().read_inflight_blocks().total_inflight_count(),
+        0
+    );
+    for (name, context) in [("Sync", sync), ("Relay", relay)] {
+        assert_eq!(context.sent_messages_len(), 0, "unexpected {name} messages");
+    }
+}
+
 #[test]
 fn test_sync_relay_collaboration() {
-    let _log_guard = ckb_logger_service::init_for_test("debug").expect("init log");
-
     let (shared, chain) = build_chain(2);
     let sync_shared = Arc::new(shared);
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -407,7 +450,7 @@ fn test_sync_relay_collaboration() {
         let compact_block_process = CompactBlockProcess::new(
             compact_block_content.as_reader(),
             &relay,
-            relay_nc as _,
+            Arc::clone(&relay_nc) as _,
             1.into(),
         );
 
@@ -415,34 +458,17 @@ fn test_sync_relay_collaboration() {
 
         assert!(status.is_ok());
 
-        {
-            let now = std::time::Instant::now();
-            while sync_shared.active_chain().tip_number() != new_block.number() {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                if now.elapsed().as_secs() > 10 {
-                    panic!("wait 10 seconds, but not sync yet.");
-                }
-            }
-        }
-
-        assert_eq!(sync_shared.active_chain().tip_number(), new_block.number());
+        wait_for_valid_tip(&sync_shared, &new_block);
 
         let status = header_process.execute();
         assert!(status.is_ok());
 
-        assert_eq!(
-            sync_shared
-                .active_chain()
-                .get_block_status(&new_block.hash()),
-            BlockStatus::BLOCK_VALID
-        )
+        assert_sync_relay_completed(&sync_shared, &new_block, &sync_nc, &relay_nc);
     }
 }
 
 #[test]
 fn test_sync_relay_collaboration2() {
-    let _log_guard = ckb_logger_service::init_for_test("debug").expect("init log");
-
     let (shared, chain) = build_chain(2);
     let sync_shared = Arc::new(shared);
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -468,23 +494,16 @@ fn test_sync_relay_collaboration2() {
             Arc::new(next_block)
         };
 
-        let new_block_1 = {
-            let tip_hash = sync_shared.active_chain().tip_header().hash();
-            let next_block = inherit_block(sync_shared.shared(), &tip_hash).build();
-            let next_timestamp = next_block.timestamp() + 2;
-            let new_block = new_block
-                .as_advanced_builder()
-                .timestamp(next_timestamp)
-                .build();
-
-            Arc::new(new_block)
-        };
+        let sibling = new_block
+            .as_advanced_builder()
+            .timestamp(new_block.timestamp() + 2)
+            .build();
 
         let compact_block_content =
             packed::CompactBlock::build_from_block(&new_block, &std::collections::HashSet::new());
 
-        let compact_block_content_1 =
-            packed::CompactBlock::build_from_block(&new_block_1, &std::collections::HashSet::new());
+        let sibling_content =
+            packed::CompactBlock::build_from_block(&sibling, &std::collections::HashSet::new());
 
         let headers_content = packed::SendHeaders::new_builder()
             .headers(
@@ -495,7 +514,7 @@ fn test_sync_relay_collaboration2() {
             )
             .build();
 
-        let nc = sync_nc as Arc<dyn ckb_network::CKBProtocolContext + Sync>;
+        let nc = Arc::clone(&sync_nc) as Arc<dyn ckb_network::CKBProtocolContext + Sync>;
         // keep header process snapshot on old state, this is the bug reason
         let header_process = HeadersProcess::new(headers_content.as_reader(), &sync, 1.into(), &nc);
 
@@ -510,22 +529,12 @@ fn test_sync_relay_collaboration2() {
 
         assert!(status.is_ok());
 
-        {
-            let now = std::time::Instant::now();
-            while sync_shared.active_chain().tip_number() != new_block.number() {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                if now.elapsed().as_secs() > 10 {
-                    panic!("wait 10 seconds, but not sync yet.");
-                }
-            }
-        }
-
-        assert_eq!(sync_shared.active_chain().tip_number(), new_block.number());
+        wait_for_valid_tip(&sync_shared, &new_block);
 
         let compact_block_process = CompactBlockProcess::new(
-            compact_block_content_1.as_reader(),
+            sibling_content.as_reader(),
             &relay,
-            relay_nc as _,
+            Arc::clone(&relay_nc) as _,
             1.into(),
         );
 
@@ -533,26 +542,22 @@ fn test_sync_relay_collaboration2() {
 
         assert_eq!(status, Status::ok());
 
-        {
-            let now = std::time::Instant::now();
-            while sync_shared.active_chain().tip_number() != new_block.number() {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                if now.elapsed().as_secs() > 10 {
-                    panic!("wait 10 seconds, but not sync yet.");
-                }
-            }
-        }
-
-        assert_eq!(sync_shared.active_chain().tip_number(), new_block.number());
+        // Both blocks have the same height. Wait for the sibling itself.
+        assert_ne!(new_block.hash(), sibling.hash());
+        assert!(
+            wait_for_expected_block_status(
+                &sync_shared,
+                &sibling.hash(),
+                BlockStatus::BLOCK_STORED
+            ),
+            "sibling {} was not stored, status: {:?}",
+            sibling.hash(),
+            sync_shared.shared().get_block_status(&sibling.hash())
+        );
 
         let status = header_process.execute();
         assert!(status.is_ok());
 
-        assert_eq!(
-            sync_shared
-                .active_chain()
-                .get_block_status(&new_block.hash()),
-            BlockStatus::BLOCK_VALID
-        )
+        assert_sync_relay_completed(&sync_shared, &new_block, &sync_nc, &relay_nc);
     }
 }
