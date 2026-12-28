@@ -622,6 +622,41 @@ fn mock_network_context(peer_num: usize) -> DummyNetworkContext {
 }
 
 #[test]
+fn stored_block_does_not_extend_fetch_past_target() {
+    let (chain, shared, sync) = start_chain(None);
+    let peer = PeerIndex::from(0);
+    sync.on_connected(&mock_network_context(1), peer);
+
+    // The cached common ancestor still points to genesis after block 1 is stored.
+    let genesis = shared.snapshot().tip_header().clone();
+    sync.peers().set_last_common_header(peer, genesis.into());
+    insert_block(chain.chain_controller(), &shared, 1, 1);
+
+    let mut header = shared.snapshot().tip_header().clone();
+    for height in 2..=3u64 {
+        header = header
+            .as_advanced_builder()
+            .number(height)
+            .parent_hash(header.hash())
+            .build();
+        sync.shared.insert_valid_header(peer, &header);
+    }
+
+    let fetch = |end| BlockFetcher::new(Arc::clone(&sync.shared), peer, IBDState::Out).fetch(end);
+    assert_eq!(fetch(2), Some(vec![vec![header.parent_hash()]]));
+    assert_eq!(
+        sync.shared
+            .state()
+            .read_inflight_blocks()
+            .peer_inflight_count(peer),
+        1
+    );
+
+    // Height 3 must remain available once the target advances.
+    assert_eq!(fetch(3), Some(vec![vec![header.hash()]]));
+}
+
+#[test]
 fn test_sync_process() {
     let consensus = Consensus::default();
     let (chain1, shared1, synchronizer1) = start_chain(Some(consensus.clone()));
