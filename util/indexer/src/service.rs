@@ -299,7 +299,7 @@ impl IndexerHandle {
                 if let Some([r0, r1]) = filter_options.script_len_range {
                     match filter_script_type {
                         IndexerScriptType::Lock => {
-                            let script_len = extract_raw_data(&output.lock()).len();
+                            let script_len = extract_raw_data(&output.lock()).len() as u64;
                             if script_len < r0 || script_len >= r1 {
                                 return None;
                             }
@@ -308,7 +308,7 @@ impl IndexerHandle {
                             let script_len = output
                                 .type_()
                                 .to_opt()
-                                .map(|script| extract_raw_data(&script).len())
+                                .map(|script| extract_raw_data(&script).len() as u64)
                                 .unwrap_or_default();
                             if script_len < r0 || script_len >= r1 {
                                 return None;
@@ -715,8 +715,26 @@ impl IndexerHandle {
             Some(IndexerSearchMode::Exact)
         );
         let filter_options: FilterOptions = search_key.try_into()?;
-        let mode = IteratorMode::From(from_key.as_ref(), direction);
         let snapshot = self.store.inner().snapshot();
+        let capacity_with_tip = |capacity: u64| {
+            let tip_mode = IteratorMode::From(&[KeyPrefix::Header as u8 + 1], Direction::Reverse);
+            let mut tip_iter = snapshot.iterator(tip_mode);
+            tip_iter.next().map(|(key, _value)| IndexerCellsCapacity {
+                capacity: capacity.into(),
+                block_hash: packed::Byte32::from_slice(&key[9..41])
+                    .expect("stored block key")
+                    .into(),
+                block_number: core::BlockNumber::from_be_bytes(
+                    key[1..9].try_into().expect("stored block key"),
+                )
+                .into(),
+            })
+        };
+        if matches!(filter_options.script_len_range, Some([start, end]) if start == end) {
+            return Ok(capacity_with_tip(0));
+        }
+
+        let mode = IteratorMode::From(from_key.as_ref(), direction);
         let mut iter = TimeoutIterator::new(snapshot.iterator(mode).skip(skip), self.timeout_limit);
         let pool = self
             .pool
@@ -776,8 +794,8 @@ impl IndexerHandle {
                 if let Some([r0, r1]) = filter_options.script_len_range {
                     match filter_script_type {
                         IndexerScriptType::Lock => {
-                            let script_len = extract_raw_data(&output.lock()).len();
-                            if script_len < r0 || script_len > r1 {
+                            let script_len = extract_raw_data(&output.lock()).len() as u64;
+                            if script_len < r0 || script_len >= r1 {
                                 return None;
                             }
                         }
@@ -785,9 +803,9 @@ impl IndexerHandle {
                             let script_len = output
                                 .type_()
                                 .to_opt()
-                                .map(|script| extract_raw_data(&script).len())
+                                .map(|script| extract_raw_data(&script).len() as u64)
                                 .unwrap_or_default();
-                            if script_len < r0 || script_len > r1 {
+                            if script_len < r0 || script_len >= r1 {
                                 return None;
                             }
                         }
@@ -838,18 +856,7 @@ impl IndexerHandle {
         if iter.is_timed_out() {
             Err(Error::invalid_params("Indexer request timeout"))
         } else {
-            let tip_mode = IteratorMode::From(&[KeyPrefix::Header as u8 + 1], Direction::Reverse);
-            let mut tip_iter = snapshot.iterator(tip_mode);
-            Ok(tip_iter.next().map(|(key, _value)| IndexerCellsCapacity {
-                capacity: capacity.into(),
-                block_hash: packed::Byte32::from_slice(&key[9..41])
-                    .expect("stored block key")
-                    .into(),
-                block_number: core::BlockNumber::from_be_bytes(
-                    key[1..9].try_into().expect("stored block key"),
-                )
-                .into(),
-            }))
+            Ok(capacity_with_tip(capacity))
         }
     }
 }
@@ -903,7 +910,7 @@ fn build_query_options(
 
 struct FilterOptions {
     script_prefix: Option<Vec<u8>>,
-    script_len_range: Option<[usize; 2]>,
+    script_len_range: Option<[u64; 2]>,
     output_data: Option<(Vec<u8>, IndexerSearchMode)>,
     output_data_len_range: Option<[usize; 2]>,
     output_capacity_range: Option<[core::Capacity; 2]>,
@@ -935,8 +942,8 @@ impl TryInto<FilterOptions> for IndexerSearchKey {
 
         let script_len_range = filter.script_len_range.map(|range| {
             [
-                Into::<u64>::into(range.start()) as usize,
-                Into::<u64>::into(range.end()) as usize,
+                Into::<u64>::into(range.start()),
+                Into::<u64>::into(range.end()),
             ]
         });
 
@@ -999,6 +1006,177 @@ mod tests {
             tmp_dir.path().to_str().unwrap(),
         )
         // Indexer::new(store, 10, 1)
+    }
+
+    #[test]
+    fn cells_capacity_script_len_range_excludes_upper_bound() {
+        let tmp_dir = tempfile::Builder::new()
+            .prefix("script-len-range")
+            .tempdir()
+            .unwrap();
+        let store = RocksdbStore::new(
+            &RocksdbStore::default_options(),
+            tmp_dir.path().to_str().unwrap(),
+        );
+        let indexer = Indexer::new(store.clone(), 10, 100, None, CustomFilters::new(None, None));
+        let rpc = IndexerHandle {
+            store,
+            pool: None,
+            request_limit: usize::MAX,
+            timeout_limit: Duration::from_secs(10),
+        };
+
+        let untyped_search_key = |upper_bound| IndexerSearchKey {
+            script: Script::default().into(),
+            script_type: IndexerScriptType::Lock,
+            filter: Some(IndexerSearchKeyFilter {
+                script_len_range: Some(IndexerRange::new(0, upper_bound)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            rpc.get_cells_capacity(untyped_search_key(0))
+                .unwrap()
+                .is_none()
+        );
+
+        let lock_script = ScriptBuilder::default()
+            .code_hash(H256([1; 32]))
+            .args(Bytes::from_static(b"lock"))
+            .build();
+        let type_script = ScriptBuilder::default()
+            .code_hash(H256([2; 32]))
+            .args(Bytes::from_static(b"type-script"))
+            .build();
+        let cellbase = TransactionBuilder::default()
+            .input(CellInput::new_cellbase_input(0))
+            .output(
+                CellOutputBuilder::default()
+                    .capacity(capacity_bytes!(1000))
+                    .lock(Script::default())
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        let tx = TransactionBuilder::default()
+            .output(
+                CellOutputBuilder::default()
+                    .capacity(capacity_bytes!(1000))
+                    .lock(lock_script.clone())
+                    .type_(Some(type_script.clone()))
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        let block = BlockBuilder::default()
+            .transaction(cellbase)
+            .transaction(tx)
+            .header(HeaderBuilder::default().number(0).build())
+            .build();
+        indexer.append(&block).unwrap();
+
+        for (script, is_lock, filtered_len) in [
+            (
+                lock_script.clone(),
+                true,
+                extract_raw_data(&type_script).len() as u64,
+            ),
+            (
+                type_script,
+                false,
+                extract_raw_data(&lock_script).len() as u64,
+            ),
+        ] {
+            let search_key = |upper_bound| IndexerSearchKey {
+                script: script.clone().into(),
+                script_type: if is_lock {
+                    IndexerScriptType::Lock
+                } else {
+                    IndexerScriptType::Type
+                },
+                filter: Some(IndexerSearchKeyFilter {
+                    script_len_range: Some(IndexerRange::new(0, upper_bound)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+            let cells = rpc
+                .get_cells(search_key(filtered_len), IndexerOrder::Asc, 10.into(), None)
+                .unwrap();
+            assert!(cells.objects.is_empty());
+            assert_eq!(
+                rpc.get_cells_capacity(search_key(filtered_len))
+                    .unwrap()
+                    .unwrap()
+                    .capacity
+                    .value(),
+                0,
+                "upper bound must be excluded for lock={is_lock} searches"
+            );
+
+            let cells = rpc
+                .get_cells(
+                    search_key(filtered_len + 1),
+                    IndexerOrder::Asc,
+                    10.into(),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(cells.objects.len(), 1);
+            assert_eq!(
+                rpc.get_cells_capacity(search_key(filtered_len + 1))
+                    .unwrap()
+                    .unwrap()
+                    .capacity
+                    .value(),
+                1000 * 100000000,
+            );
+        }
+
+        for (upper_bound, expected_count) in [(0, 0), (1, 1), (1_u64 << 32, 1)] {
+            assert_eq!(
+                rpc.get_cells(
+                    untyped_search_key(upper_bound),
+                    IndexerOrder::Asc,
+                    10.into(),
+                    None,
+                )
+                .unwrap()
+                .objects
+                .len(),
+                expected_count,
+            );
+            assert_eq!(
+                rpc.get_cells_capacity(untyped_search_key(upper_bound))
+                    .unwrap()
+                    .unwrap()
+                    .capacity
+                    .value(),
+                if expected_count == 0 {
+                    0
+                } else {
+                    capacity_bytes!(1000).as_u64()
+                },
+            );
+        }
+
+        let no_scan_rpc = IndexerHandle {
+            store: rpc.store,
+            pool: None,
+            request_limit: usize::MAX,
+            timeout_limit: Duration::ZERO,
+        };
+        assert_eq!(
+            no_scan_rpc
+                .get_cells_capacity(untyped_search_key(0))
+                .unwrap()
+                .unwrap()
+                .capacity
+                .value(),
+            0,
+        );
     }
 
     #[test]
