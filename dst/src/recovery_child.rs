@@ -65,7 +65,10 @@ fn verbose_child_does_not_block_recovery() {
         println!("end of stdout");
         std::io::stderr().write_all(&bytes).unwrap();
         eprintln!("end of stderr");
-        assert_eq!(mode, "success");
+        // A panic backtrace can push the markers out of the captured tails.
+        if mode == "failure" {
+            std::process::exit(1);
+        }
         return;
     }
 
