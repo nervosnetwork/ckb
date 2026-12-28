@@ -4,6 +4,7 @@ use crate::component::tests::util::build_tx;
 use crate::component::verify_queue::{Entry, VerifyQueue};
 use crate::pool::TxPool;
 use crate::service::{TxPoolService, TxVerificationResult};
+use crate::verify_mgr::VerifyMgr;
 use ckb_app_config::{NetworkConfig, TxPoolConfig};
 use ckb_async_runtime::new_background_runtime;
 use ckb_chain_spec::consensus::{Consensus, ConsensusBuilder};
@@ -12,7 +13,9 @@ use ckb_fee_estimator::FeeEstimator;
 use ckb_network::SessionId;
 use ckb_network::network::TransportType;
 use ckb_network::{Flags, NetworkService, NetworkState};
+use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
+use ckb_stop_handler::CancellationToken;
 use ckb_store::ChainDB;
 use ckb_types::H256;
 use ckb_types::U256;
@@ -407,6 +410,131 @@ fn service_with_relay_receiver() -> (TxPoolService, ckb_channel::Receiver<TxVeri
         },
         tx_relay_receiver,
     )
+}
+
+// A spinning select! can exhaust Tokio's cooperative budget and return Pending
+// while scheduling another poll. Check for that self-wake as well.
+async fn assert_manager_idle(mut run: std::pin::Pin<&mut impl Future<Output = ()>>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    struct WakeFlag(AtomicBool);
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut cx = Context::from_waker(&waker);
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    // Tokio defers budget-related wakes until control returns to the runtime.
+    tokio::task::yield_now().await;
+    assert!(!flag.0.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn closed_command_channel_does_not_repeat_the_last_worker_command() {
+    let (commands, receiver) = watch::channel(ChunkCommand::Resume);
+    let stop = CancellationToken::new();
+    let mut manager = VerifyMgr::new(service(), receiver, stop.clone());
+    let mut worker = manager.worker_commands(0);
+    let run = manager.run();
+    tokio::pin!(run);
+
+    commands.send(ChunkCommand::Suspend).unwrap();
+    assert!(futures_util::poll!(&mut run).is_pending());
+    assert_eq!(*worker.borrow_and_update(), ChunkCommand::Suspend);
+
+    drop(commands);
+    assert!(futures_util::poll!(&mut run).is_pending());
+    assert!(!worker.has_changed().unwrap());
+
+    stop.cancel();
+    run.await;
+}
+
+#[tokio::test]
+async fn closed_command_channel_forwards_only_the_latest_unread_command_once() {
+    let (commands, receiver) = watch::channel(ChunkCommand::Resume);
+    let stop = CancellationToken::new();
+    let mut manager = VerifyMgr::new(service(), receiver, stop.clone());
+    let mut worker = manager.worker_commands(0);
+
+    commands.send(ChunkCommand::Suspend).unwrap();
+    commands.send(ChunkCommand::Resume).unwrap();
+    drop(commands);
+
+    {
+        let mut run = std::pin::pin!(manager.run());
+        assert_manager_idle(run.as_mut()).await;
+        // Resume is also the initial value, so check for an actual send.
+        assert!(worker.has_changed().unwrap());
+        assert_eq!(*worker.borrow_and_update(), ChunkCommand::Resume);
+        assert_manager_idle(run.as_mut()).await;
+        assert!(!worker.has_changed().unwrap());
+
+        stop.cancel();
+        run.await;
+    }
+    assert_eq!(*worker.borrow(), ChunkCommand::Stop);
+    assert_eq!(manager.command_broadcasts, 2); // Resume and Stop
+}
+
+#[tokio::test]
+async fn closing_without_a_command_stays_idle_until_shutdown() {
+    for worker_count in [0, 1] {
+        for close_before_start in [false, true] {
+            let mut service = service();
+            Arc::make_mut(&mut service.tx_pool_config).max_tx_verify_workers = worker_count;
+            let (commands, receiver) = watch::channel(ChunkCommand::Resume);
+            let stop = CancellationToken::new();
+            let mut manager = VerifyMgr::new(service, receiver, stop.clone());
+            {
+                let mut run = std::pin::pin!(manager.run());
+                if !close_before_start {
+                    assert_manager_idle(run.as_mut()).await;
+                }
+                drop(commands);
+                assert_manager_idle(run.as_mut()).await;
+                stop.cancel();
+                run.await;
+            }
+            assert_eq!(manager.command_broadcasts, 1); // Stop only
+        }
+    }
+}
+
+#[tokio::test]
+async fn all_workers_receive_commands_and_stop_after_controller_closes() {
+    let mut service = service();
+    Arc::make_mut(&mut service.tx_pool_config).max_tx_verify_workers = 2;
+    let (commands, receiver) = watch::channel(ChunkCommand::Resume);
+    let stop = CancellationToken::new();
+    let mut manager = VerifyMgr::new(service, receiver, stop.clone());
+    let mut workers = [manager.worker_commands(0), manager.worker_commands(1)];
+    let mut run = std::pin::pin!(manager.run());
+
+    for command in [ChunkCommand::Suspend, ChunkCommand::Resume] {
+        commands.send(command.clone()).unwrap();
+        assert_manager_idle(run.as_mut()).await;
+        for worker in &mut workers {
+            assert_eq!(*worker.borrow_and_update(), command);
+        }
+    }
+
+    drop(commands);
+    assert_manager_idle(run.as_mut()).await;
+    for worker in &workers {
+        assert!(!worker.has_changed().unwrap());
+    }
+
+    stop.cancel();
+    run.await;
+    for worker in &workers {
+        assert_eq!(*worker.borrow(), ChunkCommand::Stop);
+    }
 }
 
 #[tokio::test]
