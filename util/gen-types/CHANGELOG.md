@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.3](https://github.com/nervosnetwork/ckb/compare/ckb-gen-types-v1.1.2...ckb-gen-types-v1.1.3) - 2026-12-28
+
+### Changed
+
+- *(test)* move inline unit tests into dedicated modules (by @chenyukang)
+
+### Fixed
+
+- *(sync)* enforce strict V0/V1 Molecule decoding on SendBlock and CompactBlock (by @eval-exec)
+- harden network, relay, tx-pool, and light-client validation paths (by @zhangsoledad)
+
+### Contributors
+
+- @eval-exec
+- @chenyukang
+- @zhangsoledad
+
 ## [1.1.2](https://github.com/nervosnetwork/ckb/compare/ckb-gen-types-v1.1.1...ckb-gen-types-v1.1.2) - 2026-09-28
 
 ### Changed

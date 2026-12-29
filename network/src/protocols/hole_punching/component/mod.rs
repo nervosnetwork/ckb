@@ -7,6 +7,7 @@ pub(crate) use connection_request_delivered::ConnectionRequestDeliveredProcess;
 pub(crate) use connection_sync::ConnectionSyncProcess;
 
 use std::{
+    collections::HashSet,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -14,10 +15,54 @@ use std::{
 use ckb_logger::debug;
 use ckb_systemtime::Instant;
 use ckb_types::{packed, prelude::*};
-use p2p::{multiaddr::Multiaddr, runtime, utils::multiaddr_to_socketaddr};
+use p2p::{
+    multiaddr::{Multiaddr, Protocol},
+    runtime,
+    utils::{TransportType, find_type, multiaddr_to_socketaddr},
+};
 use tokio::net::{TcpSocket, TcpStream};
 
-use crate::{PeerId, protocols::hole_punching::MAX_HOPS};
+use crate::{
+    PeerId,
+    protocols::{
+        hole_punching::{MAX_HOPS, MAX_TRAVERSAL_TARGETS},
+        is_allowed_remote_addr,
+    },
+};
+
+/// Whether a listen address received from a remote peer may be used as a NAT traversal target.
+///
+/// Only plain TCP over IPv4/IPv6 is supported. The address must also pass
+/// `is_allowed_remote_addr`, the rule Identify and Discovery apply to remote listen addresses:
+/// it must not contain a DNS component, and when `global_ip_only` is set its IP must be
+/// globally reachable (an IPv4-mapped IPv6 address is checked as the IPv4 address it maps to).
+/// After a successful traversal the original multiaddr, not the extracted socket address, is
+/// stored by Identify for redial, so a DNS component after the literal socket pair would let a
+/// peer steer that redial into this node's local network.
+pub(crate) fn is_traversal_addr_allowed(addr: &Multiaddr, global_ip_only: bool) -> bool {
+    matches!(find_type(addr), TransportType::Tcp)
+        && addr
+            .iter()
+            .any(|p| matches!(p, Protocol::Ip4(_) | Protocol::Ip6(_)))
+        && multiaddr_to_socketaddr(addr).is_some()
+        && is_allowed_remote_addr(addr, global_ip_only)
+}
+
+/// Filter, deduplicate by socket address, and cap NAT traversal target addresses.
+pub(crate) fn select_traversal_addrs(
+    addrs: Vec<Multiaddr>,
+    global_ip_only: bool,
+) -> Vec<Multiaddr> {
+    let mut seen = HashSet::with_capacity(MAX_TRAVERSAL_TARGETS);
+    addrs
+        .into_iter()
+        .filter(|addr| {
+            is_traversal_addr_allowed(addr, global_ip_only)
+                && multiaddr_to_socketaddr(addr).is_some_and(|socket| seen.insert(socket))
+        })
+        .take(MAX_TRAVERSAL_TARGETS)
+        .collect()
+}
 
 // Attempt to establish a TCP connection with NAT traversal
 //
@@ -279,182 +324,4 @@ pub(crate) fn forward_sync(sync: packed::ConnectionSyncReader<'_>) -> packed::Co
 }
 
 #[cfg(test)]
-mod test {
-    use super::*;
-    use crate::protocols::hole_punching::MAX_HOPS;
-    use ckb_types::packed;
-
-    #[test]
-    fn test_route() {
-        // Simulate the entire message flow from from to to, passing through forward_a, forward_b.
-        let from = PeerId::random();
-        let to = PeerId::random();
-        let forward_a = PeerId::random();
-        let forward_b = PeerId::random();
-
-        // empty listen addrs
-        let listen_addrs = packed::AddressVec::new_builder().build();
-
-        let init_request = init_request(&from, &to, listen_addrs.clone());
-
-        assert_eq!(init_request.from(), from.as_bytes().into());
-        assert_eq!(init_request.to(), to.as_bytes().into());
-        assert_eq!(init_request.max_hops(), MAX_HOPS.into());
-        // from is not in the route
-        assert_eq!(
-            init_request.route().as_bytes(),
-            packed::BytesVec::new_builder().build().as_bytes()
-        );
-
-        // in forward_a
-        let forward_request_a = forward_request(init_request.as_reader(), &forward_a);
-        assert_eq!(forward_request_a.from(), from.as_bytes().into());
-        assert_eq!(forward_request_a.to(), to.as_bytes().into());
-        assert_eq!(forward_request_a.max_hops(), (MAX_HOPS - 1).into());
-        // forward_a is in the route
-        assert_eq!(
-            forward_request_a.route().as_bytes(),
-            packed::BytesVec::new_builder()
-                .push(forward_a.as_bytes())
-                .build()
-                .as_bytes()
-        );
-
-        // in forward_b
-        let forward_request_b = forward_request(forward_request_a.as_reader(), &forward_b);
-        assert_eq!(forward_request_b.from(), from.as_bytes().into());
-        assert_eq!(forward_request_b.to(), to.as_bytes().into());
-        assert_eq!(forward_request_b.max_hops(), (MAX_HOPS - 2).into());
-        // forward_b is in the route
-        assert_eq!(
-            forward_request_b.route().as_bytes(),
-            packed::BytesVec::new_builder()
-                .push(forward_a.as_bytes())
-                .push(forward_b.as_bytes())
-                .build()
-                .as_bytes()
-        );
-
-        // in to
-        let init_delivered = init_delivered(forward_request_b.as_reader(), listen_addrs);
-        assert_eq!(init_delivered.from(), from.as_bytes().into());
-        assert_eq!(init_delivered.to(), to.as_bytes().into());
-        // forward_b is not in the route
-        assert_eq!(
-            init_delivered.route().as_bytes(),
-            packed::BytesVec::new_builder()
-                .push(forward_a.as_bytes())
-                .build()
-                .as_bytes()
-        );
-        // sync route is forward_b <- forward_a
-        assert_eq!(
-            init_delivered.sync_route().as_bytes(),
-            packed::BytesVec::new_builder()
-                .push(forward_b.as_bytes())
-                .push(forward_a.as_bytes())
-                .build()
-                .as_bytes()
-        );
-
-        // now we can start to send back the delivered message to the from
-
-        // in forward_b
-        assert_eq!(
-            init_delivered
-                .as_reader()
-                .route()
-                .iter()
-                .last()
-                .unwrap()
-                .as_slice(),
-            Into::<packed::Bytes>::into(forward_a.as_bytes()).as_slice()
-        );
-        let forward_delivered_b = forward_delivered(init_delivered.as_reader());
-        assert_eq!(forward_delivered_b.from(), from.as_bytes().into());
-        assert_eq!(forward_delivered_b.to(), to.as_bytes().into());
-        assert_eq!(
-            forward_delivered_b.route().as_bytes(),
-            packed::BytesVec::new_builder().build().as_bytes()
-        );
-        assert_eq!(
-            forward_delivered_b.sync_route().as_bytes(),
-            init_delivered.sync_route().as_bytes()
-        );
-
-        // in forward_a
-        assert!(
-            forward_delivered_b
-                .as_reader()
-                .route()
-                .iter()
-                .last()
-                .is_none()
-        );
-        let forward_delivered_a = forward_delivered(forward_delivered_b.as_reader());
-        assert_eq!(forward_delivered_a.from(), from.as_bytes().into());
-        assert_eq!(forward_delivered_a.to(), to.as_bytes().into());
-        assert_eq!(
-            forward_delivered_a.route().as_bytes(),
-            packed::BytesVec::new_builder().build().as_bytes()
-        );
-        assert_eq!(
-            forward_delivered_a.sync_route().as_bytes(),
-            init_delivered.sync_route().as_bytes()
-        );
-
-        // in from
-        assert!(
-            forward_delivered_a
-                .as_reader()
-                .route()
-                .iter()
-                .last()
-                .is_none()
-        );
-        let init_sync = init_sync(forward_delivered_a.as_reader());
-        assert_eq!(init_sync.from(), from.as_bytes().into());
-        assert_eq!(init_sync.to(), to.as_bytes().into());
-        assert_eq!(
-            init_sync.route().as_bytes(),
-            packed::BytesVec::new_builder()
-                .push(forward_b.as_bytes())
-                .build()
-                .as_bytes()
-        );
-
-        // now we can start to send back the sync message to the to
-
-        // in forward_a
-        assert_eq!(
-            init_sync
-                .as_reader()
-                .route()
-                .iter()
-                .last()
-                .unwrap()
-                .as_slice(),
-            Into::<packed::Bytes>::into(forward_b.as_bytes()).as_slice()
-        );
-        let forward_sync_a = forward_sync(init_sync.as_reader());
-        assert_eq!(forward_sync_a.from(), from.as_bytes().into());
-        assert_eq!(forward_sync_a.to(), to.as_bytes().into());
-        assert_eq!(
-            forward_sync_a.route().as_bytes(),
-            packed::BytesVec::new_builder().build().as_bytes()
-        );
-
-        // in forward_b
-        assert!(forward_sync_a.as_reader().route().iter().last().is_none());
-        let forward_sync_b = forward_sync(forward_sync_a.as_reader());
-        assert_eq!(forward_sync_b.from(), from.as_bytes().into());
-        assert_eq!(forward_sync_b.to(), to.as_bytes().into());
-        assert_eq!(
-            forward_sync_b.route().as_bytes(),
-            packed::BytesVec::new_builder().build().as_bytes()
-        );
-
-        // in to
-        assert!(forward_sync_b.as_reader().route().iter().last().is_none());
-    }
-}
+mod test;
