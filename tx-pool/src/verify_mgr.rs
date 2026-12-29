@@ -22,7 +22,12 @@ enum WorkerExit {
     Panicked { role: WorkerRole, message: String },
 }
 
+#[cfg(test)]
+type WorkerStartHook = Arc<dyn Fn(&ChunkCommand) + Send + Sync>;
+
 struct Worker {
+    #[cfg(test)]
+    on_start: Option<WorkerStartHook>,
     tasks: Arc<RwLock<VerifyQueue>>,
     command_rx: watch::Receiver<ChunkCommand>,
     service: TxPoolService,
@@ -34,6 +39,8 @@ struct Worker {
 impl Clone for Worker {
     fn clone(&self) -> Self {
         Self {
+            #[cfg(test)]
+            on_start: self.on_start.clone(),
             tasks: Arc::clone(&self.tasks),
             command_rx: self.command_rx.clone(),
             exit_signal: self.exit_signal.clone(),
@@ -53,6 +60,8 @@ impl Worker {
         role: WorkerRole,
     ) -> Self {
         Worker {
+            #[cfg(test)]
+            on_start: None,
             service,
             tasks,
             command_rx,
@@ -86,6 +95,10 @@ impl Worker {
     async fn run(mut self) {
         let queue_ready = self.tasks.read().await.subscribe();
         self.refresh_status();
+        #[cfg(test)]
+        if let Some(on_start) = &self.on_start {
+            on_start(&self.status);
+        }
         loop {
             tokio::select! {
                 _ = self.exit_signal.cancelled() => {
@@ -218,6 +231,11 @@ impl VerifyMgr {
             signal_exit,
             command_rx,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_worker_start(&mut self, index: usize, hook: WorkerStartHook) {
+        self.workers[index].1.on_start = Some(hook);
     }
 
     #[cfg(test)]

@@ -591,6 +591,62 @@ async fn closing_without_a_command_stays_idle_until_shutdown() {
 }
 
 #[tokio::test]
+async fn closed_controller_preserves_worker_status_after_panic() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::time::{Duration, timeout};
+
+    for command in [ChunkCommand::Resume, ChunkCommand::Suspend] {
+        let mut service = service();
+        Arc::make_mut(&mut service.tx_pool_config).max_tx_verify_workers = 1;
+        let (commands, receiver) = watch::channel(ChunkCommand::Resume);
+        let stop = CancellationToken::new();
+        let mut manager = VerifyMgr::new(service, receiver, stop.clone());
+        let mut worker = manager.worker_commands(0);
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let panic_once = AtomicBool::new(true);
+        manager.on_worker_start(
+            0,
+            Arc::new(move |status| {
+                started.send(status.clone()).unwrap();
+                if panic_once.swap(false, Ordering::SeqCst) {
+                    panic!("injected verify worker panic");
+                }
+            }),
+        );
+
+        // The current-thread runtime cannot poll the first worker until the
+        // manager has forwarded the final command and yielded.
+        commands.send(command.clone()).unwrap();
+        drop(commands);
+        {
+            let mut run = std::pin::pin!(manager.run());
+            assert!(futures_util::poll!(&mut run).is_pending());
+            assert_eq!(*worker.borrow_and_update(), command);
+            timeout(Duration::from_secs(5), async {
+                for _ in 0..2 {
+                    tokio::select! {
+                        status = starts.recv() => assert_eq!(status.unwrap(), command),
+                        _ = &mut run => panic!("manager exited before shutdown"),
+                    }
+                }
+            })
+            .await
+            .expect("worker did not restart");
+
+            assert_manager_idle(run.as_mut()).await;
+            assert!(!worker.has_changed().unwrap());
+            stop.cancel();
+            timeout(Duration::from_secs(5), run)
+                .await
+                .expect("manager did not stop");
+        }
+        assert!(starts.is_empty());
+        assert_eq!(*worker.borrow(), ChunkCommand::Stop);
+        assert_eq!(manager.command_broadcasts, 2);
+    }
+}
+
+#[tokio::test]
 async fn all_workers_receive_commands_and_stop_after_controller_closes() {
     let mut service = service();
     Arc::make_mut(&mut service.tx_pool_config).max_tx_verify_workers = 2;
