@@ -617,7 +617,7 @@ where
                             Key::ConsumedOutPoint(block_number, &out_point).into_vec();
 
                         if let Some(stored_consumed_cell) =
-                            self.store.get(consumed_out_point_key)?
+                            self.store.get(&consumed_out_point_key)?
                         {
                             let (
                                 generated_by_block_number,
@@ -668,6 +668,7 @@ where
                                 )?;
                             }
                             batch.put_kv(Key::OutPoint(&out_point), stored_consumed_cell)?;
+                            batch.delete(consumed_out_point_key)?;
                         }
                     }
                 }

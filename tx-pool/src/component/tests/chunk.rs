@@ -13,6 +13,7 @@ use ckb_fee_estimator::FeeEstimator;
 use ckb_network::SessionId;
 use ckb_network::network::TransportType;
 use ckb_network::{Flags, NetworkService, NetworkState, PeerIndex};
+use ckb_proposal_table::ProposalView;
 use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
 use ckb_stop_handler::CancellationToken;
@@ -618,6 +619,63 @@ async fn all_workers_receive_commands_and_stop_after_controller_closes() {
     for worker in &workers {
         assert_eq!(*worker.borrow(), ChunkCommand::Stop);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submit_entry_notifies_assembler_when_gap_becomes_proposed() {
+    use crate::{TxEntry, block_assembler::BlockAssembler, service::BlockAssemblerMessage};
+    use ckb_app_config::BlockAssemblerConfig;
+    use ckb_types::core::Capacity;
+
+    let tmp_dir = TempDir::new().unwrap();
+    let mut service = service();
+    let tx = build_tx(vec![], 1);
+    let id = tx.proposal_short_id();
+    let entry = TxEntry::dummy_resolve(tx, 700, Capacity::shannons(10), 80);
+
+    // The assembler needs the genesis block and epoch in the snapshot store.
+    let store = ChainDB::new(
+        RocksDB::open_in(&tmp_dir, ckb_db_schema::COLUMNS),
+        Default::default(),
+    );
+    let consensus = Arc::clone(&service.consensus);
+    store.init(&consensus).unwrap();
+    let snapshot = Arc::new(Snapshot::new(
+        consensus.genesis_block().header(),
+        consensus.genesis_block().difficulty(),
+        consensus.genesis_epoch_ext().clone(),
+        store.get_snapshot(),
+        ProposalView::new(Default::default(), [id.clone()].into()),
+        consensus,
+    ));
+    let config = BlockAssemblerConfig {
+        code_hash: H256::default(),
+        args: Default::default(),
+        hash_type: ckb_jsonrpc_types::ScriptHashType::Data,
+        message: Default::default(),
+        use_binary_version_as_message_prefix: false,
+        binary_version: String::new(),
+        update_interval_millis: 0,
+        notify: vec![],
+        notify_scripts: vec![],
+        notify_timeout_millis: 800,
+        notify_auth_token: None,
+    };
+    service.block_assembler = Some(BlockAssembler::new(config, Arc::clone(&snapshot)).unwrap());
+    service.tx_pool.write().await.snapshot = snapshot;
+    let (sender, mut receiver) = mpsc::channel(2);
+    service.block_assembler_sender = sender;
+
+    // Verification began at a different tip, when the transaction was still in the gap.
+    let old_tip = H256([1; 32]).into();
+    let (result, _) = service.submit_entry(old_tip, entry).await;
+    result.unwrap();
+    assert!(service.tx_pool.read().await.pool_map.has_proposed(&id));
+    assert_eq!(
+        receiver.try_recv().unwrap(),
+        BlockAssemblerMessage::Proposed
+    );
+    assert!(receiver.is_empty());
 }
 
 #[tokio::test]
