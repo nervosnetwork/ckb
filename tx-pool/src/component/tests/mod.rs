@@ -2,6 +2,7 @@ mod admission;
 mod chunk;
 mod entry;
 mod estimate;
+mod eviction;
 mod late_parent_capacity;
 mod links;
 mod orphan;

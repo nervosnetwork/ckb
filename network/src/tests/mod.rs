@@ -1,5 +1,7 @@
 mod addr_manager;
 mod compress;
+#[cfg(not(target_family = "wasm"))]
+mod network;
 mod peer_registry;
 mod peer_store;
 mod peer_store_db;

@@ -72,12 +72,6 @@ const P2P_TRY_SEND_INTERVAL: Duration = Duration::from_millis(100);
 // After 5 minutes we consider this dial hang
 pub(crate) const DIAL_HANG_TIMEOUT: Duration = Duration::from_secs(300);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DialMode {
-    Identify,
-    Feeler,
-}
-
 /// The global shared state of the network module
 pub struct NetworkState {
     pub(crate) peer_registry: RwLock<PeerRegistry>,
@@ -251,6 +245,45 @@ impl NetworkState {
                 session_id
             );
         }
+    }
+
+    pub(crate) fn handle_protocol_error(
+        &self,
+        control: &ServiceControl,
+        id: SessionId,
+        proto_id: ProtocolId,
+        error: std::io::Error,
+    ) {
+        debug!("ProtocolError({}, {}) {}", id, proto_id, error);
+        if crate::compress::is_outbound_payload_too_large(&error) {
+            warn!(
+                "Skip banning peer {} on protocol {} after local outbound size error: {}",
+                id, proto_id, error
+            );
+            return;
+        }
+        // A peer can close the stream while we are writing. Disconnect the
+        // session without penalizing the peer for a failed write.
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            if let Err(err) = control.disconnect(id) {
+                debug!("Disconnect failed {id:?}, error: {err:?}");
+            }
+            return;
+        }
+        if error.kind() != std::io::ErrorKind::InvalidData {
+            debug!(
+                "Skip banning peer {} on protocol {} for non-InvalidData protocol error: {}",
+                id, proto_id, error
+            );
+            return;
+        }
+
+        self.ban_session(
+            control,
+            id,
+            Duration::from_secs(300),
+            format!("ProtocolError id={proto_id}"),
+        );
     }
 
     pub(crate) fn ban_session(
@@ -448,14 +481,14 @@ impl NetworkState {
             .collect::<Vec<_>>()
     }
 
+    #[cfg(test)]
     pub(crate) fn can_dial(&self, addr: &Multiaddr) -> bool {
         let Some(peer_id) = extract_peer_id(addr) else {
             error!("Do not dial addr without peer id, addr: {}", addr);
             return false;
         };
-        let peer_id = &peer_id;
 
-        if self.local_peer_id() == peer_id {
+        if self.local_peer_id() == &peer_id {
             trace!("Do not dial self: {:?}, {}", peer_id, addr);
             return false;
         }
@@ -469,8 +502,8 @@ impl NetworkState {
 
         let (peer_in_registry, is_whitelist, whitelist_only) = self.with_peer_registry(|reg| {
             (
-                reg.get_key_by_peer_id(peer_id).is_some() || reg.is_feeler(addr),
-                reg.is_whitelist(peer_id),
+                reg.get_key_by_peer_id(&peer_id).is_some() || reg.is_feeler(addr),
+                reg.is_whitelist(&peer_id),
                 reg.is_whitelist_only(),
             )
         });
@@ -490,7 +523,7 @@ impl NetworkState {
             return false;
         }
 
-        if let Some(dial_started) = self.dialing_addrs.read().get(peer_id) {
+        if let Some(dial_started) = self.dialing_addrs.read().get(&peer_id) {
             trace!(
                 "Do not send repeated dial commands to network service: {:?}, {}",
                 peer_id, addr
@@ -517,6 +550,93 @@ impl NetworkState {
         }
 
         true
+    }
+
+    fn dial_inner(
+        &self,
+        addr: &Multiaddr,
+        feeler: bool,
+        submit: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let denied = || Error::Dial(format!("ignore dialing addr {addr}"));
+        let Some(peer_id) = extract_peer_id(addr) else {
+            error!("Do not dial addr without peer id, addr: {}", addr);
+            return Err(denied());
+        };
+
+        if self.local_peer_id() == &peer_id {
+            trace!("Do not dial self: {:?}, {}", peer_id, addr);
+            return Err(denied());
+        }
+        if self.public_addrs.read().contains(addr) {
+            trace!(
+                "Do not dial listened address(self): {:?}, {}",
+                peer_id, addr
+            );
+            return Err(denied());
+        }
+
+        let (is_whitelist, whitelist_only) =
+            self.with_peer_registry(|reg| (reg.is_whitelist(&peer_id), reg.is_whitelist_only()));
+        if whitelist_only && !is_whitelist {
+            trace!(
+                "Do not dial non-whitelist peer in whitelist_only mode: {:?}, {}",
+                peer_id, addr
+            );
+            return Err(denied());
+        }
+        if !is_whitelist && self.peer_store.lock().is_addr_banned(addr) {
+            trace!("Do not dial banned peer: {:?}, {}", peer_id, addr);
+            return Err(denied());
+        }
+
+        // Keep the registry and dial state locked through the nonblocking
+        // queue submission. Completion handlers cannot race registration,
+        // and a rejected command never becomes visible as a pending dial.
+        let mut registry = self.peer_registry.write();
+        if registry.get_key_by_peer_id(&peer_id).is_some() || registry.is_feeler(addr) {
+            trace!("Do not dial peer in registry: {:?}, {}", peer_id, addr);
+            return Err(denied());
+        }
+
+        let mut dialing = self.dialing_addrs.write();
+        if let Some(dial_started) = dialing.get(&peer_id) {
+            trace!(
+                "Do not send repeated dial commands to network service: {:?}, {}",
+                peer_id, addr
+            );
+            let elapsed = Instant::now().saturating_duration_since(*dial_started);
+            drop(dialing);
+            drop(registry);
+            if elapsed > DIAL_HANG_TIMEOUT {
+                #[cfg(feature = "with_sentry")]
+                with_scope(
+                    |scope| scope.set_fingerprint(Some(&["ckb-network", "dialing-timeout"])),
+                    || {
+                        capture_message(
+                            &format!(
+                                "Dialing {:?}, {:?} for more than {} seconds, \
+                                 something is wrong in network service",
+                                peer_id,
+                                addr,
+                                DIAL_HANG_TIMEOUT.as_secs(),
+                            ),
+                            Level::Warning,
+                        )
+                    },
+                );
+            }
+            return Err(denied());
+        }
+
+        debug!("Dialing {addr}");
+        submit()?;
+        dialing.insert(peer_id, Instant::now());
+        if feeler {
+            let added = registry.try_add_feeler(addr);
+            debug_assert!(added);
+        }
+        Ok(())
     }
 
     pub(crate) fn dial_success(&self, addr: &Multiaddr) {
@@ -547,61 +667,24 @@ impl NetworkState {
         }
     }
 
-    /// Dial
-    /// return value indicates the dialing is actually sent or denied.
-    fn dial_inner(
-        &self,
-        p2p_control: &ServiceControl,
-        addr: Multiaddr,
-        mode: DialMode,
-    ) -> Result<(), Error> {
-        if !self.can_dial(&addr) {
-            return Err(Error::Dial(format!("ignore dialing addr {addr}")));
-        }
-        let Some(peer_id) = extract_peer_id(&addr) else {
-            return Err(Error::Dial(format!(
-                "ignore dialing addr without peer id {addr}"
-            )));
-        };
-
-        let is_feeler = matches!(mode, DialMode::Feeler);
-        {
-            let mut dialing_addrs = self.dialing_addrs.write();
-            if dialing_addrs.contains_key(&peer_id) {
-                return Err(Error::Dial(format!("ignore repeated dialing addr {addr}")));
-            }
-            dialing_addrs.insert(peer_id.clone(), Instant::now());
-        }
-        if is_feeler && !self.with_peer_registry_mut(|reg| reg.try_add_feeler(&addr)) {
-            self.dialing_addrs.write().remove(&peer_id);
-            return Err(Error::Dial(format!("ignore feeler dialing addr {addr}")));
-        }
-        debug!("Dialing {addr}");
+    fn dial(&self, control: &ServiceControl, addr: Multiaddr, feeler: bool) {
         let target = TargetProtocol::Single(SupportProtocols::Identify.protocol_id());
-        if let Err(err) = p2p_control.dial(addr.clone(), target) {
-            if is_feeler {
-                self.with_peer_registry_mut(|reg| {
-                    reg.remove_pending_feeler(&addr);
-                });
-            }
-            self.dialing_addrs.write().remove(&peer_id);
-            return Err(err.into());
+        if let Err(err) = self.dial_inner(&addr, feeler, || {
+            control.dial(addr.clone(), target)?;
+            Ok(())
+        }) {
+            debug!("dial error: {err}");
         }
-        Ok(())
     }
 
     /// Dial just identify protocol
     pub fn dial_identify(&self, p2p_control: &ServiceControl, addr: Multiaddr) {
-        if let Err(err) = self.dial_inner(p2p_control, addr, DialMode::Identify) {
-            debug!("dial_identify error: {err}");
-        }
+        self.dial(p2p_control, addr, false);
     }
 
     /// Dial just feeler protocol
     pub fn dial_feeler(&self, p2p_control: &ServiceControl, addr: Multiaddr) {
-        if let Err(err) = self.dial_inner(p2p_control, addr, DialMode::Feeler) {
-            debug!("dial_feeler error {err}");
-        }
+        self.dial(p2p_control, addr, true);
     }
 
     /// add observed address for identify protocol
@@ -672,6 +755,7 @@ impl ExitHandler for DefaultExitHandler {
 }
 
 impl EventHandler {
+    #[cfg(test)]
     pub(crate) fn handle_protocol_error(
         &self,
         control: &ServiceControl,
@@ -679,25 +763,8 @@ impl EventHandler {
         proto_id: ProtocolId,
         error: std::io::Error,
     ) {
-        debug!("ProtocolError({}, {}) {}", id, proto_id, error);
-        if crate::compress::is_outbound_payload_too_large(&error) {
-            warn!(
-                "Skip banning peer {} on protocol {} after local outbound size error: {}",
-                id, proto_id, error
-            );
-            return;
-        }
-        if error.kind() != std::io::ErrorKind::InvalidData {
-            debug!(
-                "Skip banning peer {} on protocol {} for non-InvalidData protocol error: {}",
-                id, proto_id, error
-            );
-            return;
-        }
-        let message = format!("ProtocolError id={proto_id}");
-        // Ban because misbehave of remote peer
         self.network_state
-            .ban_session(control, id, Duration::from_secs(300), message);
+            .handle_protocol_error(control, id, proto_id, error);
     }
 
     fn inbound_eviction(&self) -> Vec<PeerIndex> {
@@ -767,9 +834,12 @@ impl ServiceHandle for EventHandler {
                 id,
                 proto_id,
                 error,
-            } => {
-                self.handle_protocol_error(&context.control().clone().into(), id, proto_id, error);
-            }
+            } => self.network_state.handle_protocol_error(
+                &context.control().clone().into(),
+                id,
+                proto_id,
+                error,
+            ),
             ServiceError::SessionTimeout { session_context } => {
                 debug!(
                     "SessionTimeout({}, {})",
@@ -1847,4 +1917,89 @@ pub(crate) fn find_type(addr: &Multiaddr) -> TransportType {
         _ => None,
     })
     .unwrap_or(TransportType::Tcp)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod dial_tests {
+    use super::*;
+
+    fn setup() -> (tempfile::TempDir, NetworkState, Multiaddr) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = NetworkState::from_config(NetworkConfig {
+            path: dir.path().to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/42/p2p/{}", PeerId::random().to_base58())
+            .parse()
+            .unwrap();
+        (dir, state, addr)
+    }
+
+    #[test]
+    fn dial_registration_is_serialized_with_completion() {
+        let (_dir, state, addr) = setup();
+        for feeler in [false, true] {
+            // Immediate queue failure must allow another attempt.
+            assert!(
+                state
+                    .dial_inner(&addr, feeler, || Err(Error::Dial("full".into())))
+                    .is_err()
+            );
+            assert!(state.dialing_addrs.read().is_empty());
+            assert!(!state.peer_registry.read().is_feeler(&addr));
+
+            state
+                .dial_inner(&addr, feeler, || {
+                    // A completion at the earliest possible point must wait.
+                    assert!(state.peer_registry.try_write().is_none());
+                    assert!(state.dialing_addrs.try_write().is_none());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(state.peer_registry.read().is_feeler(&addr), feeler);
+            assert!(
+                state
+                    .dial_inner(&addr, !feeler, || panic!("duplicate dial"))
+                    .is_err()
+            );
+            state.dial_failed(&addr);
+            assert!(state.dialing_addrs.read().is_empty());
+            assert!(!state.peer_registry.read().is_feeler(&addr));
+        }
+    }
+
+    #[test]
+    fn regular_dial_success_clears_pending_entry() {
+        let (_dir, state, addr) = setup();
+        let peer = extract_peer_id(&addr).unwrap();
+        state.dial_inner(&addr, false, || Ok(())).unwrap();
+        assert!(state.dialing_addrs.read().contains_key(&peer));
+        state.dial_success(&addr);
+        assert!(!state.dialing_addrs.read().contains_key(&peer));
+        assert!(!state.peer_registry.read().is_feeler(&addr));
+    }
+
+    #[test]
+    fn successful_feeler_allows_retry_only_after_disconnect() {
+        let (_dir, state, addr) = setup();
+        let peer = extract_peer_id(&addr).unwrap();
+        state.dial_inner(&addr, true, || Ok(())).unwrap();
+        assert!(state.dialing_addrs.read().contains_key(&peer));
+        state.dial_success(&addr);
+        assert!(!state.dialing_addrs.read().contains_key(&peer));
+        assert!(state.peer_registry.read().is_feeler(&addr));
+
+        // The connected feeler still owns the peer until its disconnect callback.
+        assert!(
+            state
+                .dial_inner(&addr, false, || panic!("active feeler"))
+                .is_err()
+        );
+        state.with_peer_registry_mut(|reg| reg.remove_feeler(&addr));
+        assert!(!state.peer_registry.read().is_feeler(&addr));
+        state.dial_inner(&addr, true, || Ok(())).unwrap();
+        assert!(state.dialing_addrs.read().contains_key(&peer));
+        assert!(state.peer_registry.read().is_feeler(&addr));
+    }
 }

@@ -11,7 +11,7 @@ use ckb_types::{
     },
     packed::{CellInput, CellOutputBuilder, OutPoint, Script, ScriptBuilder},
 };
-use faster_hex::hex_decode;
+use faster_hex::hex_decode_array;
 
 fn new_store(prefix: &str) -> RocksdbStore {
     let tmp_dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
@@ -20,6 +20,177 @@ fn new_store(prefix: &str) -> RocksdbStore {
         tmp_dir.path().to_str().unwrap(),
     )
     // Indexer::new(store, 10, 1)
+}
+
+#[test]
+fn cells_capacity_script_len_range_excludes_upper_bound() {
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("script-len-range")
+        .tempdir()
+        .unwrap();
+    let store = RocksdbStore::new(
+        &RocksdbStore::default_options(),
+        tmp_dir.path().to_str().unwrap(),
+    );
+    let indexer = Indexer::new(store.clone(), 10, 100, None, CustomFilters::new(None, None));
+    let rpc = IndexerHandle {
+        store,
+        pool: None,
+        request_limit: usize::MAX,
+        timeout_limit: Duration::from_secs(10),
+    };
+
+    let untyped_search_key = |upper_bound| IndexerSearchKey {
+        script: Script::default().into(),
+        script_type: IndexerScriptType::Lock,
+        filter: Some(IndexerSearchKeyFilter {
+            script_len_range: Some(IndexerRange::new(0, upper_bound)),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(
+        rpc.get_cells_capacity(untyped_search_key(0))
+            .unwrap()
+            .is_none()
+    );
+
+    let lock_script = ScriptBuilder::default()
+        .code_hash(H256([1; 32]))
+        .args(Bytes::from_static(b"lock"))
+        .build();
+    let type_script = ScriptBuilder::default()
+        .code_hash(H256([2; 32]))
+        .args(Bytes::from_static(b"type-script"))
+        .build();
+    let cellbase = TransactionBuilder::default()
+        .input(CellInput::new_cellbase_input(0))
+        .output(
+            CellOutputBuilder::default()
+                .capacity(capacity_bytes!(1000))
+                .lock(Script::default())
+                .build(),
+        )
+        .output_data(Bytes::default())
+        .build();
+    let tx = TransactionBuilder::default()
+        .output(
+            CellOutputBuilder::default()
+                .capacity(capacity_bytes!(1000))
+                .lock(lock_script.clone())
+                .type_(Some(type_script.clone()))
+                .build(),
+        )
+        .output_data(Bytes::default())
+        .build();
+    let block = BlockBuilder::default()
+        .transaction(cellbase)
+        .transaction(tx)
+        .header(HeaderBuilder::default().number(0).build())
+        .build();
+    indexer.append(&block).unwrap();
+
+    for (script, is_lock, filtered_len) in [
+        (
+            lock_script.clone(),
+            true,
+            extract_raw_data(&type_script).len() as u64,
+        ),
+        (
+            type_script,
+            false,
+            extract_raw_data(&lock_script).len() as u64,
+        ),
+    ] {
+        let search_key = |upper_bound| IndexerSearchKey {
+            script: script.clone().into(),
+            script_type: if is_lock {
+                IndexerScriptType::Lock
+            } else {
+                IndexerScriptType::Type
+            },
+            filter: Some(IndexerSearchKeyFilter {
+                script_len_range: Some(IndexerRange::new(0, upper_bound)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let cells = rpc
+            .get_cells(search_key(filtered_len), IndexerOrder::Asc, 10.into(), None)
+            .unwrap();
+        assert!(cells.objects.is_empty());
+        assert_eq!(
+            rpc.get_cells_capacity(search_key(filtered_len))
+                .unwrap()
+                .unwrap()
+                .capacity
+                .value(),
+            0,
+            "upper bound must be excluded for lock={is_lock} searches"
+        );
+
+        let cells = rpc
+            .get_cells(
+                search_key(filtered_len + 1),
+                IndexerOrder::Asc,
+                10.into(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(cells.objects.len(), 1);
+        assert_eq!(
+            rpc.get_cells_capacity(search_key(filtered_len + 1))
+                .unwrap()
+                .unwrap()
+                .capacity
+                .value(),
+            1000 * 100000000,
+        );
+    }
+
+    for (upper_bound, expected_count) in [(0, 0), (1, 1), (1_u64 << 32, 1)] {
+        assert_eq!(
+            rpc.get_cells(
+                untyped_search_key(upper_bound),
+                IndexerOrder::Asc,
+                10.into(),
+                None,
+            )
+            .unwrap()
+            .objects
+            .len(),
+            expected_count,
+        );
+        assert_eq!(
+            rpc.get_cells_capacity(untyped_search_key(upper_bound))
+                .unwrap()
+                .unwrap()
+                .capacity
+                .value(),
+            if expected_count == 0 {
+                0
+            } else {
+                capacity_bytes!(1000).as_u64()
+            },
+        );
+    }
+
+    let no_scan_rpc = IndexerHandle {
+        store: rpc.store,
+        pool: None,
+        request_limit: usize::MAX,
+        timeout_limit: Duration::ZERO,
+    };
+    assert_eq!(
+        no_scan_rpc
+            .get_cells_capacity(untyped_search_key(0))
+            .unwrap()
+            .unwrap()
+            .capacity
+            .value(),
+        0,
+    );
 }
 
 #[test]
@@ -1056,8 +1227,7 @@ fn output_data_filter_mode_rpc() {
         .output_data(Bytes::default())
         .build();
 
-    let mut data = [0u8; 7];
-    hex_decode("62e907b15cbfaa".as_bytes(), &mut data).unwrap();
+    let data = hex_decode_array::<7>(b"62e907b15cbfaa").unwrap();
     let tx01 = TransactionBuilder::default()
         .output(
             CellOutputBuilder::default()
@@ -1079,8 +1249,7 @@ fn output_data_filter_mode_rpc() {
     indexer.append(&block0).unwrap();
 
     // test get_cells rpc with output_data Prefix search mode
-    let mut data = [0u8; 1];
-    hex_decode("62".as_bytes(), &mut data).unwrap();
+    let data = hex_decode_array::<1>(b"62").unwrap();
     let cells = rpc
         .get_cells(
             IndexerSearchKey {
@@ -1119,8 +1288,7 @@ fn output_data_filter_mode_rpc() {
     assert_eq!(1, cells.objects.len(),);
 
     // test get_cells rpc with output_data Partial search mode
-    let mut data = [0u8; 3];
-    hex_decode("e907b1".as_bytes(), &mut data).unwrap();
+    let data = hex_decode_array::<3>(b"e907b1").unwrap();
     let cells = rpc
         .get_cells(
             IndexerSearchKey {
@@ -1140,8 +1308,7 @@ fn output_data_filter_mode_rpc() {
     assert_eq!(1, cells.objects.len(),);
 
     // test get_cells rpc with output_data Exact search mode
-    let mut data = [0u8; 7];
-    hex_decode("62e907b15cbfaa".as_bytes(), &mut data).unwrap();
+    let data = hex_decode_array::<7>(b"62e907b15cbfaa").unwrap();
     let cells = rpc
         .get_cells(
             IndexerSearchKey {
@@ -1180,8 +1347,7 @@ fn output_data_filter_mode_rpc() {
     assert_eq!(1, cells.objects.len(),);
 
     // test get_cells_capacity rpc with output_data Exact search mode
-    let mut data = [0u8; 7];
-    hex_decode("62e907b15cbfaa".as_bytes(), &mut data).unwrap();
+    let data = hex_decode_array::<7>(b"62e907b15cbfaa").unwrap();
     let cells_capacity = rpc
         .get_cells_capacity(IndexerSearchKey {
             script: lock_script11.clone().into(),
@@ -1197,8 +1363,7 @@ fn output_data_filter_mode_rpc() {
     assert_eq!(200000000000, capacity);
 
     // test get_cells_capacity rpc with output_data Prefix search mode
-    let mut data = [0u8; 6];
-    hex_decode("62e907b15cbf".as_bytes(), &mut data).unwrap();
+    let data = hex_decode_array::<6>(b"62e907b15cbf").unwrap();
     let cells_capacity = rpc
         .get_cells_capacity(IndexerSearchKey {
             script: lock_script11.clone().into(),
@@ -1229,8 +1394,7 @@ fn output_data_filter_mode_rpc() {
     assert_eq!(200000000000, capacity);
 
     // test get_cells_capacity rpc with output_data Partial search mode
-    let mut data = [0u8; 2];
-    hex_decode("5cbf".as_bytes(), &mut data).unwrap();
+    let data = hex_decode_array::<2>(b"5cbf").unwrap();
     let cells_capacity = rpc
         .get_cells_capacity(IndexerSearchKey {
             script: lock_script11.clone().into(),

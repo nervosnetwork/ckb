@@ -315,6 +315,7 @@ where
                     self.ensure_vms_instantiated(&[vm_id_to_run])?;
                     self.instantiated.retain(|id, _| *id == vm_id_to_run);
                     self.suspended.clear();
+                    self.inherited_fd.clear();
                     self.states.clear();
                     self.states.insert(vm_id_to_run, VmState::Terminated);
                 } else {
@@ -344,6 +345,7 @@ where
                     }
                     // Close fds
                     self.fds.retain(|_, vm_id| *vm_id != vm_id_to_run);
+                    self.inherited_fd.remove(&vm_id_to_run);
                     // Clear terminated VM states
                     self.states.remove(&vm_id_to_run);
                     self.instantiated.remove(&vm_id_to_run);

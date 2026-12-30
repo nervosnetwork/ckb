@@ -1,5 +1,5 @@
 use ckb_types::{bytes::Bytes, packed};
-use faster_hex::hex_decode;
+use faster_hex::hex_decode_vec;
 use schemars::JsonSchema;
 use std::fmt;
 
@@ -98,12 +98,9 @@ impl<'b> serde::de::Visitor<'b> for BytesVisitor {
         }
 
         let bytes = &v.as_bytes()[2..];
-        if bytes.is_empty() {
-            return Ok(JsonBytes::default());
-        }
-        let mut buffer = vec![0; bytes.len() >> 1]; // we checked length
-        hex_decode(bytes, &mut buffer).map_err(|_| E::custom("Invalid character"))?;
-        Ok(JsonBytes::from_vec(buffer))
+        hex_decode_vec(bytes)
+            .map(JsonBytes::from_vec)
+            .map_err(|_| E::custom("Invalid character"))
     }
 
     fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
