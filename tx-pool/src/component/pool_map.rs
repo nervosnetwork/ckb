@@ -215,10 +215,15 @@ impl PoolMap {
         if self.entries.get_by_id(&tx_short_id).is_some() {
             return Ok((false, evicts));
         }
-        let (total_tx_size, total_tx_cycles) =
-            self.updated_stat_for_add_tx(entry.size, entry.cycles)?;
+        // Reject overflow before ancestor checks can mutate the pool.
+        let totals_before_eviction = self.updated_stat_for_add_tx(entry.size, entry.cycles)?;
         trace!("pool_map.add_{:?} {}", status, entry.transaction().hash());
         evicts = self.check_and_record_ancestors(&mut entry)?;
+        let (total_tx_size, total_tx_cycles) = if evicts.is_empty() {
+            totals_before_eviction
+        } else {
+            self.updated_stat_for_add_tx(entry.size, entry.cycles)?
+        };
         self.record_entry_edges(&entry)?;
         self.insert_entry(&entry, status);
         self.record_entry_descendants(&entry);
