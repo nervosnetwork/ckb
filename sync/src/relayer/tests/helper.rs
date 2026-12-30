@@ -298,17 +298,37 @@ pub(crate) fn gen_block(
     block_builder.build()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BanRecord {
+    pub(crate) peer: PeerIndex,
+    pub(crate) duration: Duration,
+    pub(crate) reason: String,
+}
+
 pub(crate) struct MockProtocolContext {
+    bans: Option<Mutex<Vec<BanRecord>>>,
     protocol: SupportProtocols,
     sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+    connected_peers: Mutex<Vec<PeerIndex>>,
 }
 
 impl MockProtocolContext {
     pub(crate) fn new(protocol: SupportProtocols) -> Self {
         Self {
             protocol,
+            bans: None,
             sent_messages: Default::default(),
+            connected_peers: Default::default(),
         }
+    }
+
+    pub(crate) fn with_ban_recording(mut self) -> Self {
+        self.bans = Some(Mutex::new(Vec::new()));
+        self
+    }
+
+    pub(crate) fn take_bans(&self) -> Vec<BanRecord> {
+        std::mem::take(&mut *self.bans.as_ref().expect("ban recording disabled").lock())
     }
 
     pub(crate) fn has_sent(
@@ -324,6 +344,10 @@ impl MockProtocolContext {
 
     pub(crate) fn sent_messages_len(&self) -> usize {
         self.sent_messages.lock().len()
+    }
+
+    pub(crate) fn set_connected_peers(&self, peers: Vec<PeerIndex>) {
+        *self.connected_peers.lock() = peers;
     }
 }
 
@@ -479,7 +503,7 @@ impl CKBProtocolContext for MockProtocolContext {
         unimplemented!();
     }
     fn connected_peers(&self) -> Vec<PeerIndex> {
-        vec![]
+        self.connected_peers.lock().clone()
     }
     fn full_relay_connected_peers(&self) -> Vec<PeerIndex> {
         vec![]
@@ -487,8 +511,16 @@ impl CKBProtocolContext for MockProtocolContext {
     fn report_peer(&self, _peer_index: PeerIndex, _behaviour: Behaviour) {
         unimplemented!();
     }
-    fn ban_peer(&self, _peer_index: PeerIndex, _duration: Duration, _reason: String) {
-        unimplemented!();
+    fn ban_peer(&self, peer: PeerIndex, duration: Duration, reason: String) {
+        let record = BanRecord {
+            peer,
+            duration,
+            reason,
+        };
+        let Some(bans) = &self.bans else {
+            panic!("unexpected ban: {record:?}");
+        };
+        bans.lock().push(record);
     }
     fn protocol_id(&self) -> ProtocolId {
         self.protocol.protocol_id()

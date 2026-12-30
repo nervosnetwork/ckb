@@ -1,4 +1,4 @@
-use crate::{Node, Spec};
+use crate::{Node, Spec, utils::wait_until};
 use ckb_logger::info;
 
 pub struct PoolPersisted;
@@ -41,6 +41,18 @@ impl Spec for PoolPersisted {
 
         info!("Start node0");
         node0.start();
+
+        // The RPC server can start responding before persisted transactions are loaded.
+        assert!(
+            wait_until(30, || {
+                let info = node0.get_tip_tx_pool_info();
+                info.pending == tx_pool_info_original.pending
+                    && info.proposed == tx_pool_info_original.proposed
+            }),
+            "timed out waiting for the persisted tx-pool to reload: original={:?}, reloaded={:?}",
+            tx_pool_info_original,
+            node0.get_tip_tx_pool_info(),
+        );
 
         let tx_pool_info_reloaded = node0.get_tip_tx_pool_info();
         info!("TxPool should be same as before");
