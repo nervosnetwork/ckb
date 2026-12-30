@@ -5,20 +5,18 @@ use ckb_systemtime::{Duration, Instant};
 use p2p::{
     SessionId, async_trait, bytes,
     context::{ProtocolContext, ProtocolContextMutRef, SessionContext},
-    multiaddr::Multiaddr,
+    multiaddr::{Multiaddr, Protocol},
     traits::ServiceProtocol,
     utils::is_reachable,
 };
 use rand::seq::SliceRandom;
 
+use self::protocol::{decode, encode};
+pub(crate) use self::state::RemoteAddress;
 pub use self::{
     addr::{AddressManager, MisbehaveResult, Misbehavior},
     protocol::{DiscoveryMessage, Node, Nodes},
     state::SessionState,
-};
-use self::{
-    protocol::{decode, encode},
-    state::RemoteAddress,
 };
 use crate::{Flags, NetworkState, ProtocolId};
 
@@ -119,23 +117,36 @@ impl<M: AddressManager + Send + Sync> ServiceProtocol for DiscoveryProtocol<M> {
                             // the address of peer listen.
                             let mut items = self.addr_mgr.get_random(2500, required_flags);
 
-                            // change client random outbound port to client listen port
-                            debug!("listen port: {:?}", listen_port);
-                            if let Some(port) = listen_port {
-                                state.remote_addr.update_port(port);
-                                state.addr_known.insert(state.remote_addr.to_inner());
-                                // add client listen address to manager
-                                if let RemoteAddress::Listen(ref addr) = state.remote_addr {
-                                    let flags = self.addr_mgr.node_flags(session.id);
-                                    self.addr_mgr.add_new_addr(
-                                        session.id,
-                                        (addr.clone(), flags.unwrap_or(Flags::COMPATIBILITY)),
-                                    );
+                            // Skip TCP listen-port substitution and reuse-port
+                            // promotion for QUIC sessions: Tentacle creates an
+                            // ephemeral client UDP endpoint per outbound QUIC
+                            // dial, so its source port is never a dialable
+                            // listener and does not correspond to the TCP
+                            // listen port reported in GetNodes.
+                            let is_quic = state
+                                .remote_addr
+                                .to_inner()
+                                .iter()
+                                .any(|p| matches!(p, Protocol::QuicV1));
+                            if !is_quic {
+                                // change client random outbound port to client listen port
+                                debug!("listen port: {:?}", listen_port);
+                                if let Some(port) = listen_port {
+                                    state.remote_addr.update_port(port);
+                                    state.addr_known.insert(state.remote_addr.to_inner());
+                                    // add client listen address to manager
+                                    if let RemoteAddress::Listen(ref addr) = state.remote_addr {
+                                        let flags = self.addr_mgr.node_flags(session.id);
+                                        self.addr_mgr.add_new_addr(
+                                            session.id,
+                                            (addr.clone(), flags.unwrap_or(Flags::COMPATIBILITY)),
+                                        );
+                                    }
                                 }
-                            }
-                            if version >= state::REUSE_PORT_VERSION {
-                                // after enable reuse port, it can be broadcast
-                                state.remote_addr.change_to_listen();
+                                if version >= state::REUSE_PORT_VERSION {
+                                    // after enable reuse port, it can be broadcast
+                                    state.remote_addr.change_to_listen();
+                                }
                             }
 
                             let max = ::std::cmp::min(MAX_ADDR_TO_SEND, count as usize);

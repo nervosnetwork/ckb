@@ -293,9 +293,9 @@ fn net_service_start_with_listen(
     }
 }
 
-pub fn wait_until<F>(secs: u64, f: F) -> bool
+pub fn wait_until<F>(secs: u64, mut f: F) -> bool
 where
-    F: Fn() -> bool,
+    F: FnMut() -> bool,
 {
     let start = Instant::now();
     let timeout = Duration::new(secs, 0);
@@ -420,11 +420,18 @@ fn test_quic_inbound_advertises_dialable_listen_addr() {
         Flags::COMPATIBILITY,
         Flags::COMPATIBILITY,
     );
-    let mut advertised = outbound.listen_addr.clone();
-    advertised.push(Protocol::P2P(Cow::Owned(
-        outbound.network_state.local_peer_id().as_bytes().to_vec(),
-    )));
-    outbound.network_state.add_public_addr(advertised);
+    let third = net_service_start_quic(
+        "/test/1".to_string(),
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+
+    // `outbound.listen_addr` already ends with `/p2p/<peer_id>` and must be
+    // accepted by Tentacle's QUIC dialer without duplicating `/p2p`.
+    assert!(p2p::quic::endpoint::parse_quic_multiaddr(&outbound.listen_addr).is_ok());
+    outbound
+        .network_state
+        .add_public_addr(outbound.listen_addr.clone());
 
     outbound.dial(
         &inbound,
@@ -433,11 +440,8 @@ fn test_quic_inbound_advertises_dialable_listen_addr() {
     wait_connect_state(&outbound, 1);
     wait_connect_state(&inbound, 1);
 
-    let mut expected = outbound.listen_addr.clone();
-    expected.push(Protocol::P2P(Cow::Owned(
-        outbound.network_state.local_peer_id().as_bytes().to_vec(),
-    )));
-    assert!(wait_until(10, || {
+    let expected = outbound.listen_addr.clone();
+    let advertised = wait_until(10, || {
         inbound
             .network_state
             .peer_store
@@ -445,7 +449,373 @@ fn test_quic_inbound_advertises_dialable_listen_addr() {
             .fetch_random_addrs(16, Flags::COMPATIBILITY)
             .into_iter()
             .any(|info| info.addr == expected)
+    });
+    assert!(
+        advertised,
+        "inbound did not record advertised QUIC listener {expected}"
+    );
+
+    let dial_addr = inbound
+        .network_state
+        .peer_store
+        .lock()
+        .fetch_random_addrs(16, Flags::COMPATIBILITY)
+        .into_iter()
+        .find(|info| info.addr == expected)
+        .map(|info| info.addr)
+        .expect("advertised QUIC listener must be present");
+
+    // A third node must be able to actually dial the advertised QUIC listener.
+    third.dial_addr(
+        dial_addr,
+        TargetProtocol::Single(SupportProtocols::Identify.protocol_id()),
+    );
+    wait_connect_state(&third, 1);
+    wait_connect_state(&outbound, 2);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn test_quic_ephemeral_observed_port_not_advertised() {
+    // Node A does not advertise any QUIC listener in `public_addrs`. When A
+    // dials B over QUIC, B observes A's ephemeral UDP client port. That
+    // ephemeral port must neither be promoted by B's Discovery nor stored in
+    // A's `observed_addrs` and re-advertised by A to C via Identify.
+    let node_a = net_service_start_quic(
+        "/test/1".to_string(),
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+    let node_b = net_service_start_quic(
+        "/test/1".to_string(),
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+    let node_c = net_service_start_quic(
+        "/test/1".to_string(),
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+
+    node_a.dial(
+        &node_b,
+        TargetProtocol::Single(SupportProtocols::Identify.protocol_id()),
+    );
+    wait_connect_state(&node_a, 1);
+    wait_connect_state(&node_b, 1);
+
+    // Wait for Identify + Discovery handshake between A and B.
+    assert!(wait_until(10, || {
+        node_b
+            .connected_sessions()
+            .first()
+            .is_some_and(|sid| node_b.session_version(*sid).is_some())
     }));
+    assert!(wait_until(10, || {
+        node_a
+            .connected_sessions()
+            .first()
+            .is_some_and(|sid| node_a.session_version(*sid).is_some())
+    }));
+
+    // Node A must not store observed QUIC endpoints.
+    assert!(
+        !node_a
+            .network_state
+            .observed_addrs(16)
+            .iter()
+            .any(|addr| addr.iter().any(|p| matches!(p, Protocol::QuicV1))),
+        "ephemeral QUIC observed address must not be stored"
+    );
+
+    // Node B must not promote A's ephemeral QUIC port to a dialable listener.
+    let a_peer_id = node_a.network_state.local_peer_id().clone();
+    assert!(
+        !node_b
+            .network_state
+            .peer_store
+            .lock()
+            .addr_manager()
+            .addrs_iter()
+            .any(|info| {
+                info.addr.iter().any(|p| matches!(p, Protocol::QuicV1))
+                    && p2p::utils::extract_peer_id(&info.addr).as_ref() == Some(&a_peer_id)
+            }),
+        "node_b must not record node_a's ephemeral QUIC port in peer store"
+    );
+
+    // Now A dials C: C must not record any QUIC listener for A either.
+    node_a.dial(
+        &node_c,
+        TargetProtocol::Single(SupportProtocols::Identify.protocol_id()),
+    );
+    wait_connect_state(&node_a, 2);
+    wait_connect_state(&node_c, 1);
+    assert!(wait_until(10, || {
+        node_c
+            .connected_sessions()
+            .first()
+            .is_some_and(|sid| node_c.session_version(*sid).is_some())
+    }));
+    assert!(
+        !node_c
+            .network_state
+            .peer_store
+            .lock()
+            .fetch_random_addrs(16, Flags::COMPATIBILITY)
+            .iter()
+            .any(|info| {
+                info.addr.iter().any(|p| matches!(p, Protocol::QuicV1))
+                    && p2p::utils::extract_peer_id(&info.addr).as_ref() == Some(&a_peer_id)
+            }),
+        "node_c must not record node_a's ephemeral QUIC port as an outbound address"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn test_outbound_peer_quic_fallback_when_tcp_unavailable() {
+    use crate::{network::TransportType, services::outbound_peer::OutboundPeerService};
+
+    // Server listens ONLY on QUIC (no TCP listener).
+    let server = net_service_start_quic(
+        "/test/1".to_string(),
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+    let server_peer_id = server.network_state.local_peer_id().clone();
+
+    // Reserve an ephemeral TCP port and close it immediately so TCP dials fail.
+    let closed_tcp_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let unavailable_tcp_addr: Multiaddr = format!(
+        "/ip4/127.0.0.1/tcp/{}/p2p/{}",
+        closed_tcp_port,
+        server_peer_id.to_base58()
+    )
+    .parse()
+    .unwrap();
+    let working_quic_addr = server.listen_addr.clone();
+
+    let client = net_service_start_with_listen(
+        "/test/1".to_string(),
+        true,
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+        "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+        true,
+    );
+
+    client.network_state.with_peer_store_mut(|peer_store| {
+        peer_store
+            .add_addr(unavailable_tcp_addr.clone(), Flags::COMPATIBILITY)
+            .unwrap();
+        peer_store
+            .add_addr(working_quic_addr.clone(), Flags::COMPATIBILITY)
+            .unwrap();
+    });
+
+    let mut outbound = OutboundPeerService::new(
+        Arc::clone(&client.network_state),
+        client.control.clone(),
+        Duration::from_secs(1),
+        vec![TransportType::Tcp, TransportType::QuicV1],
+    );
+
+    // Tick 1: `dial_feeler` tries TCP first; QUIC for the same PeerId must NOT
+    // be charged a retry while TCP is dialed.
+    outbound.dial_feeler();
+    {
+        let peer_store = client.network_state.peer_store.lock();
+        let tcp_info = peer_store
+            .addr_manager()
+            .get(&unavailable_tcp_addr)
+            .unwrap();
+        let quic_info = peer_store.addr_manager().get(&working_quic_addr).unwrap();
+        assert_eq!(tcp_info.attempts_count, 1);
+        assert_eq!(
+            quic_info.attempts_count, 0,
+            "suppressed QUIC address must not be charged a retry"
+        );
+    }
+
+    // Subsequent ticks: once the TCP dial fails, TCP is cooled down for 60s,
+    // so `dial_feeler` gives QUIC a turn. A successful QUIC feeler runs
+    // Identify and records `working_quic_addr` as a connected outbound address
+    // in the peer store (`last_connected_at_ms > 0`).
+    assert!(
+        wait_until(10, || {
+            outbound.dial_feeler();
+            client
+                .network_state
+                .peer_store
+                .lock()
+                .addr_manager()
+                .get(&working_quic_addr)
+                .is_some_and(|info| info.last_connected_at_ms > 0)
+        }),
+        "outbound peer service should give QUIC a turn and verify it when TCP is unavailable"
+    );
+
+    // The unavailable TCP address must still never have connected.
+    assert_eq!(
+        client
+            .network_state
+            .peer_store
+            .lock()
+            .addr_manager()
+            .get(&unavailable_tcp_addr)
+            .unwrap()
+            .last_connected_at_ms,
+        0
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn test_outbound_peer_suppressed_quic_never_exhausts_retry_budget() {
+    use crate::{network::TransportType, services::outbound_peer::OutboundPeerService};
+
+    // Start a real service control so dial submissions succeed for TCP, while
+    // keeping a synthetic peer's TCP dial pending across multiple ticks.
+    let client = net_service_start_with_listen(
+        "/test/1".to_string(),
+        false,
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+        "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+        true,
+    );
+
+    let peer_id = crate::PeerId::random();
+    // Hold a silent local TCP listener so the TCP dial connects at the kernel
+    // level and stays pending in Tentacle's handshake (5s timeout) across all
+    // five synchronous ticks below.
+    let _silent_tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_port = _silent_tcp_listener.local_addr().unwrap().port();
+    let tcp_addr: Multiaddr = format!(
+        "/ip4/127.0.0.1/tcp/{}/p2p/{}",
+        silent_port,
+        peer_id.to_base58()
+    )
+    .parse()
+    .unwrap();
+    let quic_addr: Multiaddr = format!(
+        "/ip4/127.0.0.1/udp/{}/quic-v1/p2p/{}",
+        silent_port,
+        peer_id.to_base58()
+    )
+    .parse()
+    .unwrap();
+
+    client.network_state.with_peer_store_mut(|peer_store| {
+        peer_store
+            .add_addr(tcp_addr.clone(), Flags::COMPATIBILITY)
+            .unwrap();
+        peer_store
+            .add_addr(quic_addr.clone(), Flags::COMPATIBILITY)
+            .unwrap();
+    });
+
+    let mut outbound = OutboundPeerService::new(
+        Arc::clone(&client.network_state),
+        client.control.clone(),
+        Duration::from_secs(1),
+        vec![TransportType::Tcp, TransportType::QuicV1],
+    );
+
+    // Tick 1 submits the TCP dial (which remains pending in `dialing_addrs`),
+    // and ticks 2..=5 repeat `dial_feeler` while TCP is still pending (so
+    // `fetch_addrs_to_feeler` skips TCP due to 1-minute cooldown and picks
+    // QUIC on every tick, which `dial_inner` suppresses by peer ID).
+    for _ in 0..5 {
+        outbound.dial_feeler();
+    }
+
+    let peer_store = client.network_state.peer_store.lock();
+    let tcp_info = peer_store.addr_manager().get(&tcp_addr).unwrap();
+    let quic_info = peer_store.addr_manager().get(&quic_addr).unwrap();
+    assert_eq!(
+        tcp_info.attempts_count, 1,
+        "TCP address should have been dialed once"
+    );
+    assert_eq!(
+        quic_info.attempts_count, 0,
+        "QUIC address must keep full retry budget when suppressed by pending TCP dial"
+    );
+    assert_eq!(
+        quic_info.last_tried_at_ms, 0,
+        "suppressed QUIC address must not have last_tried_at_ms set"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn test_proxy_blocks_outbound_quic_from_bootnodes_whitelist_and_peer_store() {
+    use crate::{network::TransportType, services::outbound_peer::OutboundPeerService};
+
+    let quic_server = net_service_start_quic(
+        "/test/1".to_string(),
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+    let quic_addr = quic_server.listen_addr.clone();
+
+    let tmp_dir = tempdir().expect("create tempdir failed");
+    let mut config = NetworkConfig {
+        max_peers: 19,
+        max_outbound_peers: 5,
+        path: tmp_dir.path().to_path_buf(),
+        discovery_local_address: true,
+        bootnodes: vec![quic_addr.clone()],
+        whitelist_peers: vec![quic_addr.clone()],
+        ..Default::default()
+    };
+    config.proxy.proxy_url = Some("socks5://127.0.0.1:9050".to_owned());
+
+    let network_state = Arc::new(
+        NetworkState::from_config(config)
+            .unwrap()
+            .required_flags(Flags::COMPATIBILITY),
+    );
+    network_state.with_peer_store_mut(|peer_store| {
+        peer_store
+            .add_addr(quic_addr.clone(), Flags::COMPATIBILITY)
+            .unwrap();
+    });
+
+    // Even with a QUIC-capable service control, `NetworkState::dial_inner` and
+    // `OutboundPeerService` must never dial QUIC when a proxy is configured.
+    let mut outbound = OutboundPeerService::new(
+        Arc::clone(&network_state),
+        quic_server.control.clone(),
+        Duration::from_secs(1),
+        vec![TransportType::Tcp],
+    );
+
+    // Run enough ticks to exercise whitelist, feeler, peer-store, and bootnodes
+    // (bootnodes trigger when `try_identify_count > 3`).
+    for _ in 0..5 {
+        outbound.dial_feeler();
+        outbound.try_dial_peers();
+    }
+    for addr in network_state.config.whitelist_peers() {
+        assert!(!network_state.try_dial(&quic_server.control, addr, false));
+    }
+
+    assert_eq!(quic_server.session_num(), 0);
+    assert_eq!(
+        network_state
+            .peer_store
+            .lock()
+            .addr_manager()
+            .get(&quic_addr)
+            .unwrap()
+            .attempts_count,
+        0
+    );
 }
 
 #[cfg(not(target_family = "wasm"))]

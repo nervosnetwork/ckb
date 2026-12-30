@@ -467,9 +467,14 @@ impl Callback for IdentifyCallback {
         let mut listens = self.listen_addrs();
 
         if listens.len() < MAX_RETURN_LISTEN_ADDRS {
+            // Exclude observed-only QUIC endpoints: Tentacle creates an
+            // ephemeral client UDP socket per outbound QUIC dial, so an
+            // observed QUIC address is never a dialable listener.
             let observe_addrs = self
                 .network_state
-                .observed_addrs(MAX_RETURN_LISTEN_ADDRS - listens.len());
+                .observed_addrs(MAX_RETURN_LISTEN_ADDRS - listens.len())
+                .into_iter()
+                .filter(|addr| !addr.iter().any(|p| matches!(p, Protocol::QuicV1)));
             listens.extend(observe_addrs);
             listens
         } else {
@@ -535,6 +540,12 @@ impl Callback for IdentifyCallback {
     }
 
     fn add_observed_addr(&mut self, mut addr: Multiaddr, session_id: SessionId) -> MisbehaveResult {
+        // Tentacle opens an ephemeral client UDP endpoint per outbound QUIC
+        // dial, so an observed QUIC address is not a dialable listener and must
+        // not be stored or re-advertised.
+        if addr.iter().any(|p| matches!(p, Protocol::QuicV1)) {
+            return MisbehaveResult::Continue;
+        }
         if extract_peer_id(&addr).is_none() {
             addr.push(Protocol::P2P(Cow::Borrowed(
                 self.network_state.local_peer_id().as_bytes(),
