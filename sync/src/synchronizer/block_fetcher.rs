@@ -270,9 +270,7 @@ impl BlockFetcher {
                     // Do not download repeatedly
                 } else if (matches!(self.ibd, IBDState::In)
                     || state.compare_with_pending_compact(&hash, now))
-                    && state
-                        .write_inflight_blocks()
-                        .insert(self.peer, (header.number(), hash).into())
+                    && state.insert_inflight_block(self.peer, (header.number(), hash).into())
                 {
                     debug!(
                         "block: {}-{} added to inflight, block_status: {:?}",
