@@ -1,6 +1,6 @@
 [package]
 name = "ckb-chain-spec"
-version = "1.1.2"
+version = "1.1.4"
 license = "MIT"
 authors = ["Nervos Core Dev <dev@nervos.org>"]
 edition = "2024"
@@ -28,7 +28,6 @@ ckb-logger.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 cacache = { version = "13.0.0", default-features = false, features = [
   "tokio-runtime",
-  "mmap",
 ] }
 
 [dev-dependencies]

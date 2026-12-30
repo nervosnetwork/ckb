@@ -144,12 +144,18 @@ impl Worker {
                 }
             };
 
+            let declared_cycles = entry.remote.and_then(|origin| origin.declared_cycles);
             if let Some((res, snapshot)) = self
                 .service
                 ._process_tx(
                     entry.tx.clone(),
-                    entry.remote.map(|e| e.0),
+                    declared_cycles,
                     Some(&mut self.command_rx),
+                    if entry.is_proposal || entry.remote.is_some() {
+                        crate::verification::calibration::time_limit(declared_cycles)
+                    } else {
+                        None
+                    },
                 )
                 .await
             {
@@ -317,7 +323,7 @@ impl VerifyMgr {
     }
 }
 
-fn panic_payload_to_string(payload: &(dyn Any + Send)) -> String {
+pub(crate) fn panic_payload_to_string(payload: &(dyn Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_owned()
     } else if let Some(message) = payload.downcast_ref::<String>() {

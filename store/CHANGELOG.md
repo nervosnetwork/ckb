@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.3](https://github.com/nervosnetwork/ckb/compare/ckb-store-v1.1.2...ckb-store-v1.1.3) - 2026-12-28
+
+### Fixed
+
+- harden network, relay, tx-pool, and light-client validation paths (by @zhangsoledad)
+- *(light-client)* avoid loading block bodies in proof responses (by @eval-exec)
+- *(chain)* update canonical epoch index only after fork becomes main chain (by @Officeyutong)
+
+### Contributors
+
+- @zhangsoledad
+- @eval-exec
+- @Officeyutong
+
+## [1.1.2](https://github.com/nervosnetwork/ckb/compare/ckb-store-v1.1.1...ckb-store-v1.1.2) - 2026-09-28
+
+### Changed
+
+- *(deps)* bump the all-dependencies group across 1 directory with 1 update (by @eval-exec)
+
+### Contributors
+
+- @eval-exec
+
 ## [1.1.1](https://github.com/nervosnetwork/ckb/compare/ckb-store-v1.1.0...ckb-store-v1.1.1) - 2026-06-08
 
 ### Changed

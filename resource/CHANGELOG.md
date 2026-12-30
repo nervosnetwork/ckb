@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.2](https://github.com/nervosnetwork/ckb/compare/ckb-resource-v1.2.1...ckb-resource-v1.2.2) - 2026-12-28
+
+### Removed
+
+- remove preview chain (#5365) (by @eval-exec)
+
+### Contributors
+
+- @eval-exec
+
+## [1.2.1](https://github.com/nervosnetwork/ckb/compare/ckb-resource-v1.2.0...ckb-resource-v1.2.1) - 2026-09-28
+
+### Removed
+
+- remove network alert module (#5304) (by @chenyukang)
+
+### Contributors
+
+- @chenyukang
+
 ## [1.2.0](https://github.com/nervosnetwork/ckb/compare/ckb-resource-v1.1.2...ckb-resource-v1.2.0) - 2026-07-28
 
 ### Added

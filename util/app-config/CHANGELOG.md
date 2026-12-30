@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/nervosnetwork/ckb/compare/ckb-app-config-v1.3.1...ckb-app-config-v1.4.0) - 2026-12-28
+
+### Added
+
+- *(tx-pool)* bound network and dry-run verification CPU time (by @zhangsoledad)
+
+### Changed
+
+- *(test)* move inline unit tests into dedicated modules (by @chenyukang)
+
+### Fixed
+
+- harden network, relay, tx-pool, and light-client validation paths (by @zhangsoledad)
+
+### Contributors
+
+- @chenyukang
+- @zhangsoledad
+
+## [1.3.1](https://github.com/nervosnetwork/ckb/compare/ckb-app-config-v1.3.0...ckb-app-config-v1.3.1) - 2026-09-28
+
+### Removed
+
+- remove network alert module (#5304) (by @chenyukang)
+
+### Contributors
+
+- @chenyukang
+
 ## [1.3.0](https://github.com/nervosnetwork/ckb/compare/ckb-app-config-v1.2.2...ckb-app-config-v1.3.0) - 2026-07-28
 
 ### Added

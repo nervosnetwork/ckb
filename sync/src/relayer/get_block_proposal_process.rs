@@ -35,8 +35,13 @@ impl<'a> GetBlockProposalProcess<'a> {
         {
             // The block proposal request is separate from uncles,
             // so here the limit is only used to calculate the maximum value of uncles
-            let limit = shared.consensus().max_block_proposals_limit()
-                * (shared.consensus().max_uncles_num() as u64);
+            let max_block_proposals_limit = shared.consensus().max_block_proposals_limit();
+            let max_uncles_num = shared.consensus().max_uncles_num() as u64;
+            let Some(limit) = max_block_proposals_limit.checked_mul(max_uncles_num) else {
+                return StatusCode::ProtocolMessageIsMalformed.with_context(format!(
+                    "consensus max_block_proposals_limit({max_block_proposals_limit}) * max_uncles_num({max_uncles_num}) overflows"
+                ));
+            };
             if message_len as u64 > limit {
                 return StatusCode::ProtocolMessageIsMalformed.with_context(format!(
                     "GetBlockProposal proposals count({message_len}) > consensus max_block_proposals_limit({limit})"
@@ -54,15 +59,17 @@ impl<'a> GetBlockProposalProcess<'a> {
         let fetched_transactions = {
             let tx_pool = self.relayer.shared.shared().tx_pool_controller();
             let fetch_txs = tx_pool.fetch_txs(proposals.clone()).await;
-            if let Err(e) = fetch_txs {
-                debug_target!(
-                    crate::LOG_TARGET_RELAY,
-                    "relayer tx_pool_controller send fetch_txs error: {:?}",
-                    e
-                );
-                return Status::ok();
+            match fetch_txs {
+                Ok(fetch_txs) => fetch_txs,
+                Err(e) => {
+                    debug_target!(
+                        crate::LOG_TARGET_RELAY,
+                        "relayer tx_pool_controller send fetch_txs error: {:?}",
+                        e
+                    );
+                    return Status::ok();
+                }
             }
-            fetch_txs.unwrap()
         };
         // Transactions that do not exist on this node
         let not_exist_proposals: Vec<packed::ProposalShortId> = proposals

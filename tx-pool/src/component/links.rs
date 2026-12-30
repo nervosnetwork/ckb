@@ -51,22 +51,23 @@ impl TxLinksMap {
 
     pub fn calc_relation_ids(
         &self,
-        mut stage: HashSet<ProposalShortId>,
+        stage: HashSet<ProposalShortId>,
         relation: Relation,
     ) -> HashSet<ProposalShortId> {
         let mut relation_ids = HashSet::with_capacity(stage.len());
+        let mut stack: Vec<ProposalShortId> = stage.into_iter().collect();
 
-        while let Some(id) = stage.iter().next().cloned() {
-            //recursively
+        while let Some(id) = stack.pop() {
+            if !relation_ids.insert(id.clone()) {
+                continue;
+            }
             if let Some(tx_links) = self.inner.get(&id) {
                 for direct_id in tx_links.get_direct_ids(relation) {
                     if !relation_ids.contains(direct_id) {
-                        stage.insert(direct_id.clone());
+                        stack.push(direct_id.clone());
                     }
                 }
             }
-            stage.remove(&id);
-            relation_ids.insert(id);
         }
         relation_ids
     }
@@ -83,6 +84,7 @@ impl TxLinksMap {
         self.calc_relative_ids(short_id, Relation::Children)
     }
 
+    #[cfg(test)]
     pub fn get_children(&self, short_id: &ProposalShortId) -> Option<&HashSet<ProposalShortId>> {
         self.inner.get(short_id).map(|link| &link.children)
     }

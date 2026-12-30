@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1](https://github.com/nervosnetwork/ckb/compare/ckb-verification-contextual-v1.2.0...ckb-verification-contextual-v1.2.1) - 2026-12-28
+
+### Changed
+
+- record why the tx verification cache is not hardfork bound (by @chenyukang)
+
+### Fixed
+
+- close sync, tx-pool, and epoch index gaps (by @zhangsoledad)
+
+### Contributors
+
+- @zhangsoledad
+- @chenyukang
+
 ## [1.2.0](https://github.com/nervosnetwork/ckb/compare/ckb-verification-contextual-v1.1.1...ckb-verification-contextual-v1.2.0) - 2026-08-05
 
 ### Changed

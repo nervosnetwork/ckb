@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.5](https://github.com/nervosnetwork/ckb/compare/ckb-constant-v1.1.4...ckb-constant-v1.1.5) - 2026-12-28
+
+### Changed
+
+- update assume valid target (by @eval-exec)
+
+### Contributors
+
+- @eval-exec
+
+## [1.1.4](https://github.com/nervosnetwork/ckb/compare/ckb-constant-v1.1.3...ckb-constant-v1.1.4) - 2026-09-28
+
+### Changed
+
+- bump assume valid target (by @eval-exec)
+
+### Contributors
+
+- @eval-exec
+
 ## [1.1.3](https://github.com/nervosnetwork/ckb/compare/ckb-constant-v1.1.2...ckb-constant-v1.1.3) - 2026-07-28
 
 ### Changed

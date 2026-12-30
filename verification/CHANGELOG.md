@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/nervosnetwork/ckb/compare/ckb-verification-v1.2.1...ckb-verification-v1.3.0) - 2026-12-28
+
+### Added
+
+- *(tx-pool)* bound network and dry-run verification CPU time (by @zhangsoledad)
+
+### Changed
+
+- *(test)* move inline unit tests into dedicated modules (by @chenyukang)
+- record why the tx verification cache is not hardfork bound (by @chenyukang)
+
+### Fixed
+
+- *(verification)* report a missing ancestor instead of panicking on median time (by @chenyukang)
+- close sync, tx-pool, and epoch index gaps (by @zhangsoledad)
+- *(script)* use strict validation mode in tx pool and update ckb-vm to 0.24.16 (by @mohanson)
+
+### Contributors
+
+- @chenyukang
+- @zhangsoledad
+- @mohanson
+
+## [1.2.1](https://github.com/nervosnetwork/ckb/compare/ckb-verification-v1.2.0...ckb-verification-v1.2.1) - 2026-09-28
+
+### Changed
+
+- Merge tag 'v0.210.0' into develop (by @eval-exec)
+
+### Fixed
+
+- restore verification docs and sync progress reporting (#5336) (by @zhangsoledad)
+- prevent overflow in various calculations and add validation  (#5325) (by @chenyukang)
+
+### Contributors
+
+- @zhangsoledad
+- @eval-exec
+- @chenyukang
+
 ## [1.2.0](https://github.com/nervosnetwork/ckb/compare/ckb-verification-v1.1.1...ckb-verification-v1.2.0) - 2026-07-28
 
 ### Added

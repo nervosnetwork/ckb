@@ -326,6 +326,41 @@ fn check_exec_wrong_callee_format() {
     assert!(result.is_err());
 }
 
+#[test]
+fn check_exec_partial_load_failure() {
+    if SCRIPT_VERSION != crate::ScriptVersion::V1 {
+        return;
+    }
+    let script_version = SCRIPT_VERSION;
+    let (caller_cell, caller_hash) =
+        load_cell_from_path("testdata/exec_caller_exit_zero_after_failed_exec");
+    let (callee_cell, _callee_hash) =
+        load_cell_from_path("testdata/exec_callee_partial_load_failure");
+
+    let caller_script = Script::new_builder()
+        .hash_type(script_version.data_hash_type())
+        .code_hash(caller_hash)
+        .build();
+    let output = CellOutputBuilder::default()
+        .capacity(capacity_bytes!(100))
+        .lock(caller_script)
+        .build();
+    let input = CellInput::new(OutPoint::null(), 0);
+    let transaction = TransactionBuilder::default().input(input).build();
+    let dummy_cell = create_dummy_cell(output);
+
+    let rtx = ResolvedTransaction {
+        transaction,
+        resolved_cell_deps: vec![caller_cell, callee_cell],
+        resolved_inputs: vec![dummy_cell],
+        resolved_dep_groups: vec![],
+    };
+
+    let verifier = TransactionScriptsVerifierWithEnv::new();
+    let result = verifier.verify_without_limit(script_version, &rtx);
+    assert!(result.is_err());
+}
+
 #[tokio::test]
 async fn async_check_exec_wrong_callee_format() {
     let script_version = SCRIPT_VERSION;
@@ -357,7 +392,7 @@ async fn async_check_exec_wrong_callee_format() {
 
     let verifier = TransactionScriptsVerifierWithEnv::new();
     let result = verifier
-        .verify_without_limit_async(script_version, &rtx)
+        .verify_with_runner(script_version, &rtx, Cycle::MAX)
         .await;
     assert!(result.is_err());
 }

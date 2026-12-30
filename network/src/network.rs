@@ -1,8 +1,9 @@
 //! Global state struct and start function
+use crate::compress::OutboundPayloadLimits;
 use crate::errors::Error;
 #[cfg(not(target_family = "wasm"))]
 use crate::errors::P2PError;
-use crate::peer_registry::{ConnectionStatus, PeerRegistry};
+use crate::peer_registry::{BanTarget, ConnectionStatus, PeerRegistry};
 use crate::peer_store::{
     PeerStore,
     types::{AddrInfo, BannedAddr},
@@ -12,6 +13,7 @@ use crate::protocols::{
     discovery::{DiscoveryAddressManager, DiscoveryProtocol},
     feeler::Feeler,
     identify::{Flags, IdentifyCallback, IdentifyProtocol},
+    is_globally_reachable_unicast,
     ping::PingHandler,
     support_protocols::SupportProtocols,
 };
@@ -44,7 +46,7 @@ use p2p::{
         TargetSession,
     },
     traits::ServiceHandle,
-    utils::{extract_peer_id, is_reachable, multiaddr_to_socketaddr},
+    utils::{extract_peer_id, multiaddr_to_socketaddr},
     yamux::config::Config as YamuxConfig,
 };
 use rand::prelude::IteratorRandom;
@@ -68,7 +70,13 @@ use tokio::{self, sync::oneshot};
 const P2P_SEND_TIMEOUT: Duration = Duration::from_secs(6);
 const P2P_TRY_SEND_INTERVAL: Duration = Duration::from_millis(100);
 // After 5 minutes we consider this dial hang
-const DIAL_HANG_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const DIAL_HANG_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DialMode {
+    Identify,
+    Feeler,
+}
 
 /// The global shared state of the network module
 pub struct NetworkState {
@@ -88,6 +96,9 @@ pub struct NetworkState {
     /// Node supported protocols
     /// fields: ProtocolId, Protocol Name, Supported Versions
     pub(crate) protocols: RwLock<Vec<(ProtocolId, String, Vec<String>)>>,
+    /// Per-protocol outbound payload limits, used to reject oversized outbound
+    /// messages before they reach the network codec.
+    pub(crate) outbound_payload_limits: RwLock<HashMap<ProtocolId, OutboundPayloadLimits>>,
     pub(crate) required_flags: Flags,
 }
 
@@ -105,7 +116,7 @@ impl NetworkState {
             .chain(config.public_addresses.iter())
             .cloned()
             .filter_map(|mut addr| match multiaddr_to_socketaddr(&addr) {
-                Some(socket_addr) if !is_reachable(socket_addr.ip()) => None,
+                Some(socket_addr) if !is_globally_reachable_unicast(socket_addr.ip()) => None,
                 _ => {
                     match extract_peer_id(&addr) {
                         Some(peer_id) if peer_id != local_peer_id => {
@@ -121,9 +132,9 @@ impl NetworkState {
             .collect();
         info!("Loading the peer store. This process may take a few seconds to complete.");
 
-        let peer_store = Mutex::new(PeerStore::load_from_dir_or_default(
-            config.peer_store_path(),
-        ));
+        let mut peer_store = PeerStore::load_from_dir_or_default(config.peer_store_path());
+        peer_store.retain_canonical_addrs();
+        let peer_store = Mutex::new(peer_store);
         info!("Loaded the peer store.");
 
         if let Some(ref proxy_url) = config.proxy.proxy_url {
@@ -153,6 +164,7 @@ impl NetworkState {
             local_peer_id,
             active: AtomicBool::new(true),
             protocols: RwLock::new(Vec::new()),
+            outbound_payload_limits: RwLock::new(HashMap::new()),
             required_flags: Flags::SYNC | Flags::DISCOVERY | Flags::RELAY,
         })
     }
@@ -168,7 +180,7 @@ impl NetworkState {
             .chain(config.public_addresses.iter())
             .cloned()
             .filter_map(|mut addr| match multiaddr_to_socketaddr(&addr) {
-                Some(socket_addr) if !is_reachable(socket_addr.ip()) => None,
+                Some(socket_addr) if !is_globally_reachable_unicast(socket_addr.ip()) => None,
                 _ => {
                     if extract_peer_id(&addr).is_none() {
                         addr.push(Protocol::P2P(Cow::Borrowed(local_peer_id.as_bytes())));
@@ -178,7 +190,9 @@ impl NetworkState {
             })
             .collect();
         info!("Loading the peer store. This process may take a few seconds to complete.");
-        let peer_store = Mutex::new(PeerStore::load_from_idb(config.peer_store_path()).await);
+        let mut peer_store = PeerStore::load_from_idb(config.peer_store_path()).await;
+        peer_store.retain_canonical_addrs();
+        let peer_store = Mutex::new(peer_store);
         let bootnodes = config.bootnodes();
 
         let peer_registry = PeerRegistry::new(
@@ -201,6 +215,7 @@ impl NetworkState {
             local_peer_id,
             active: AtomicBool::new(true),
             protocols: RwLock::new(Vec::new()),
+            outbound_payload_limits: RwLock::new(HashMap::new()),
             required_flags: Flags::SYNC | Flags::DISCOVERY | Flags::RELAY,
         })
     }
@@ -245,39 +260,75 @@ impl NetworkState {
         duration: Duration,
         reason: String,
     ) {
-        if let Some(addr) = self.with_peer_registry(|reg| {
-            reg.get_peer(session_id)
-                .filter(|peer| !peer.is_whitelist)
-                .map(|peer| peer.connected_addr.clone())
-        }) {
-            info!(
-                "Ban peer {:?} for {} seconds, reason: {}",
-                addr,
-                duration.as_secs(),
-                reason
-            );
-            if let Some(metrics) = ckb_metrics::handle() {
-                metrics.ckb_network_ban_peer.inc();
-            }
-            if let Some(peer) = self.with_peer_registry_mut(|reg| reg.remove_peer(session_id)) {
-                let message = format!("Ban for {} seconds, reason: {}", duration.as_secs(), reason);
-                self.peer_store.lock().ban_addr(
-                    &peer.connected_addr,
-                    duration.as_millis() as u64,
-                    reason,
+        match self.with_peer_registry_mut(|reg| reg.take_ban_target(session_id)) {
+            BanTarget::Whitelisted => {
+                debug!(
+                    "Ban session({}) skipped: peer is on the whitelist",
+                    session_id
                 );
-                if let Err(err) =
-                    disconnect_with_message(p2p_control, peer.session_id, message.as_str())
+            }
+            BanTarget::Peer(addr) => {
+                info!(
+                    "Ban peer {:?} for {} seconds, reason: {}",
+                    addr,
+                    duration.as_secs(),
+                    reason
+                );
+                if let Some(metrics) = ckb_metrics::handle() {
+                    metrics.ckb_network_ban_peer.inc();
+                }
+                let message = format!("Ban for {} seconds, reason: {}", duration.as_secs(), reason);
+                let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
                 {
-                    debug!("Disconnect failed {:?}, error: {:?}", peer.session_id, err);
+                    let mut peer_store = self.peer_store.lock();
+                    peer_store.remove_disconnected_peer(&addr);
+                    peer_store.ban_addr(&addr, duration_ms, reason);
+                }
+                if let Err(err) = disconnect_with_message(p2p_control, session_id, message.as_str())
+                {
+                    debug!("Disconnect failed {:?}, error: {:?}", session_id, err);
                 }
             }
-        } else {
-            debug!(
-                "Ban session({}) failed: not found in peer registry or it is on the whitelist",
-                session_id
-            );
+            BanTarget::Feeler(addr) => {
+                info!(
+                    "Ban feeler peer {:?} for {} seconds, reason: {}",
+                    addr,
+                    duration.as_secs(),
+                    reason
+                );
+                if let Some(metrics) = ckb_metrics::handle() {
+                    metrics.ckb_network_ban_peer.inc();
+                }
+                let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+                {
+                    let mut peer_store = self.peer_store.lock();
+                    peer_store.remove_disconnected_peer(&addr);
+                    peer_store.ban_addr(&addr, duration_ms, reason);
+                }
+                if let Err(err) = disconnect_session(p2p_control, session_id) {
+                    debug!("Disconnect failed {:?}, error: {:?}", session_id, err);
+                }
+            }
+            BanTarget::Unregistered => {
+                debug!(
+                    "Ban session({}) not found in peer registry; forcing disconnect",
+                    session_id
+                );
+                if let Err(err) = disconnect_session(p2p_control, session_id) {
+                    debug!("Disconnect failed {:?}, error: {:?}", session_id, err);
+                }
+            }
         }
+    }
+
+    pub(crate) fn open_feeler_session(&self, session_context: &SessionContext) -> bool {
+        // Keep the same lock order as `accept_peer`: lock `peer_store` before `peer_registry`.
+        let peer_store = self.peer_store.lock();
+        self.peer_registry.write().open_feeler_session(
+            session_context.id,
+            &session_context.address,
+            &peer_store,
+        )
     }
 
     pub(crate) fn accept_peer(
@@ -380,6 +431,14 @@ impl NetworkState {
         self.dial_identify(p2p_control, address);
     }
 
+    /// Outbound payload limits registered for a protocol.
+    pub(crate) fn outbound_payload_limits(
+        &self,
+        proto_id: ProtocolId,
+    ) -> Option<OutboundPayloadLimits> {
+        self.outbound_payload_limits.read().get(&proto_id).copied()
+    }
+
     /// use a filter to get protocol id list
     pub fn get_protocol_ids<F: Fn(ProtocolId) -> bool>(&self, filter: F) -> Vec<ProtocolId> {
         self.protocols
@@ -390,12 +449,11 @@ impl NetworkState {
     }
 
     pub(crate) fn can_dial(&self, addr: &Multiaddr) -> bool {
-        let peer_id = extract_peer_id(addr);
-        if peer_id.is_none() {
+        let Some(peer_id) = extract_peer_id(addr) else {
             error!("Do not dial addr without peer id, addr: {}", addr);
             return false;
-        }
-        let peer_id = peer_id.as_ref().unwrap();
+        };
+        let peer_id = &peer_id;
 
         if self.local_peer_id() == peer_id {
             trace!("Do not dial self: {:?}, {}", peer_id, addr);
@@ -409,11 +467,26 @@ impl NetworkState {
             return false;
         }
 
-        let peer_in_registry = self.with_peer_registry(|reg| {
-            reg.get_key_by_peer_id(peer_id).is_some() || reg.is_feeler(addr)
+        let (peer_in_registry, is_whitelist, whitelist_only) = self.with_peer_registry(|reg| {
+            (
+                reg.get_key_by_peer_id(peer_id).is_some() || reg.is_feeler(addr),
+                reg.is_whitelist(peer_id),
+                reg.is_whitelist_only(),
+            )
         });
         if peer_in_registry {
             trace!("Do not dial peer in registry: {:?}, {}", peer_id, addr);
+            return false;
+        }
+        if whitelist_only && !is_whitelist {
+            trace!(
+                "Do not dial non-whitelist peer in whitelist_only mode: {:?}, {}",
+                peer_id, addr
+            );
+            return false;
+        }
+        if !is_whitelist && self.peer_store.lock().is_addr_banned(addr) {
+            trace!("Do not dial banned peer: {:?}, {}", peer_id, addr);
             return false;
         }
 
@@ -454,11 +527,23 @@ impl NetworkState {
 
     pub(crate) fn dial_failed(&self, addr: &Multiaddr) {
         self.with_peer_registry_mut(|reg| {
-            reg.remove_feeler(addr);
+            reg.remove_pending_feeler(addr);
         });
 
         if let Some(peer_id) = extract_peer_id(addr) {
             self.dialing_addrs.write().remove(&peer_id);
+        }
+    }
+
+    pub(crate) fn prune_expired_pending_feelers(&self, now: Instant, timeout: Duration) {
+        let expired_peer_ids =
+            self.with_peer_registry_mut(|reg| reg.remove_expired_pending_feelers(now, timeout));
+        if !expired_peer_ids.is_empty() {
+            let mut dialing_addrs = self.dialing_addrs.write();
+            for peer_id in expired_peer_ids {
+                debug!("Remove expired pending feeler {:?}", peer_id);
+                dialing_addrs.remove(&peer_id);
+            }
         }
     }
 
@@ -468,44 +553,54 @@ impl NetworkState {
         &self,
         p2p_control: &ServiceControl,
         addr: Multiaddr,
-        target: TargetProtocol,
+        mode: DialMode,
     ) -> Result<(), Error> {
         if !self.can_dial(&addr) {
             return Err(Error::Dial(format!("ignore dialing addr {addr}")));
         }
+        let Some(peer_id) = extract_peer_id(&addr) else {
+            return Err(Error::Dial(format!(
+                "ignore dialing addr without peer id {addr}"
+            )));
+        };
 
+        let is_feeler = matches!(mode, DialMode::Feeler);
+        {
+            let mut dialing_addrs = self.dialing_addrs.write();
+            if dialing_addrs.contains_key(&peer_id) {
+                return Err(Error::Dial(format!("ignore repeated dialing addr {addr}")));
+            }
+            dialing_addrs.insert(peer_id.clone(), Instant::now());
+        }
+        if is_feeler && !self.with_peer_registry_mut(|reg| reg.try_add_feeler(&addr)) {
+            self.dialing_addrs.write().remove(&peer_id);
+            return Err(Error::Dial(format!("ignore feeler dialing addr {addr}")));
+        }
         debug!("Dialing {addr}");
-        p2p_control.dial(addr.clone(), target)?;
-        self.dialing_addrs.write().insert(
-            extract_peer_id(&addr).expect("verified addr"),
-            Instant::now(),
-        );
+        let target = TargetProtocol::Single(SupportProtocols::Identify.protocol_id());
+        if let Err(err) = p2p_control.dial(addr.clone(), target) {
+            if is_feeler {
+                self.with_peer_registry_mut(|reg| {
+                    reg.remove_pending_feeler(&addr);
+                });
+            }
+            self.dialing_addrs.write().remove(&peer_id);
+            return Err(err.into());
+        }
         Ok(())
     }
 
     /// Dial just identify protocol
     pub fn dial_identify(&self, p2p_control: &ServiceControl, addr: Multiaddr) {
-        if let Err(err) = self.dial_inner(
-            p2p_control,
-            addr,
-            TargetProtocol::Single(SupportProtocols::Identify.protocol_id()),
-        ) {
+        if let Err(err) = self.dial_inner(p2p_control, addr, DialMode::Identify) {
             debug!("dial_identify error: {err}");
         }
     }
 
     /// Dial just feeler protocol
     pub fn dial_feeler(&self, p2p_control: &ServiceControl, addr: Multiaddr) {
-        if let Err(err) = self.dial_inner(
-            p2p_control,
-            addr.clone(),
-            TargetProtocol::Single(SupportProtocols::Identify.protocol_id()),
-        ) {
+        if let Err(err) = self.dial_inner(p2p_control, addr, DialMode::Feeler) {
             debug!("dial_feeler error {err}");
-        } else {
-            self.with_peer_registry_mut(|reg| {
-                reg.add_feeler(&addr);
-            });
         }
     }
 
@@ -577,6 +672,34 @@ impl ExitHandler for DefaultExitHandler {
 }
 
 impl EventHandler {
+    pub(crate) fn handle_protocol_error(
+        &self,
+        control: &ServiceControl,
+        id: SessionId,
+        proto_id: ProtocolId,
+        error: std::io::Error,
+    ) {
+        debug!("ProtocolError({}, {}) {}", id, proto_id, error);
+        if crate::compress::is_outbound_payload_too_large(&error) {
+            warn!(
+                "Skip banning peer {} on protocol {} after local outbound size error: {}",
+                id, proto_id, error
+            );
+            return;
+        }
+        if error.kind() != std::io::ErrorKind::InvalidData {
+            debug!(
+                "Skip banning peer {} on protocol {} for non-InvalidData protocol error: {}",
+                id, proto_id, error
+            );
+            return;
+        }
+        let message = format!("ProtocolError id={proto_id}");
+        // Ban because misbehave of remote peer
+        self.network_state
+            .ban_session(control, id, Duration::from_secs(300), message);
+    }
+
     fn inbound_eviction(&self) -> Vec<PeerIndex> {
         if self.network_state.config.bootnode_mode {
             let status = self.network_state.connection_status();
@@ -645,15 +768,7 @@ impl ServiceHandle for EventHandler {
                 proto_id,
                 error,
             } => {
-                debug!("ProtocolError({}, {}) {}", id, proto_id, error);
-                let message = format!("ProtocolError id={proto_id}");
-                // Ban because misbehave of remote peer
-                self.network_state.ban_session(
-                    &context.control().clone().into(),
-                    id,
-                    Duration::from_secs(300),
-                    message,
-                );
+                self.handle_protocol_error(&context.control().clone().into(), id, proto_id, error);
             }
             ServiceError::SessionTimeout { session_context } => {
                 debug!(
@@ -729,7 +844,9 @@ impl ServiceHandle for EventHandler {
                     session_context.id, session_context.address,
                 );
 
-                self.network_state.dial_success(&session_context.address);
+                if session_context.ty.is_outbound() {
+                    self.network_state.dial_success(&session_context.address);
+                }
 
                 let iter = self.inbound_eviction();
 
@@ -743,9 +860,8 @@ impl ServiceHandle for EventHandler {
                     }
                 }
 
-                if self
-                    .network_state
-                    .with_peer_registry(|reg| reg.is_feeler(&session_context.address))
+                if session_context.ty.is_outbound()
+                    && self.network_state.open_feeler_session(&session_context)
                 {
                     debug!(
                         "Feeler connected {} => {}",
@@ -778,11 +894,7 @@ impl ServiceHandle for EventHandler {
                                 "Peer registry failed {:?}. Disconnect {} => {}",
                                 err, session_context.id, session_context.address,
                             );
-                            if let Err(err) = disconnect_with_message(
-                                &control,
-                                session_context.id,
-                                "reject peer connection",
-                            ) {
+                            if let Err(err) = disconnect_session(&control, session_context.id) {
                                 debug!(
                                     "Disconnect failed {:?}, error: {:?}",
                                     session_context.id, err
@@ -799,7 +911,7 @@ impl ServiceHandle for EventHandler {
                 );
                 let peer_exists = self.network_state.with_peer_registry_mut(|reg| {
                     // should make sure feelers is clean
-                    reg.remove_feeler(&session_context.address);
+                    reg.remove_feeler_session(session_context.id);
                     reg.remove_peer(session_context.id).is_some()
                 });
                 if peer_exists {
@@ -992,7 +1104,7 @@ impl NetworkService {
                     .tcp_proxy_random_auth(config.proxy.proxy_random_auth);
                 info!(
                     "set tcp_proxy_config: {:?}, proxy_random_auth: {}",
-                    config.proxy.proxy_url.clone(),
+                    proxy::redact_proxy_url(proxy_url),
                     config.proxy.proxy_random_auth
                 );
             };
@@ -1007,7 +1119,10 @@ impl NetworkService {
                 })
             };
             if let Some(onion_proxy_url) = onion_proxy_url {
-                info!("set tcp_onion_config: {:?}", onion_proxy_url);
+                info!(
+                    "set tcp_onion_config: {:?}",
+                    proxy::redact_proxy_url(&onion_proxy_url)
+                );
                 service_builder = service_builder.tcp_onion_config(&onion_proxy_url);
             }
         }
@@ -1158,6 +1273,11 @@ impl NetworkService {
             bg_services,
             version: identify_announce.1,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_p2p_service(self) -> Service<EventHandler, SecioKeyPair> {
+        self.p2p_service
     }
 
     /// Start the network in the background and return a controller
@@ -1454,16 +1574,21 @@ impl NetworkController {
 
     /// disconnect peers with matched peer_ip or peer_ip_network, eg: 192.168.0.2 or 192.168.0.0/24
     fn disconnect_peers_in_ip_range(&self, address: IpNetwork, reason: &str) {
+        let canonical_range = crate::peer_store::ban_list::canonicalize_ip_network(address);
         self.network_state.with_peer_registry(|reg| {
             reg.peers().iter().for_each(|(peer_index, peer)| {
-                if let Some(addr) = multiaddr_to_socketaddr(&peer.connected_addr)
-                    && address.contains(addr.ip())
-                {
-                    let _ = disconnect_with_message(
-                        &self.p2p_control,
-                        *peer_index,
-                        &format!("Ban peer {}, reason: {}", addr.ip(), reason),
-                    );
+                if let Some(addr) = multiaddr_to_socketaddr(&peer.connected_addr) {
+                    let ip = addr.ip();
+                    let canonical_ip = ip.to_canonical();
+                    if canonical_range.contains(canonical_ip)
+                        || (canonical_ip != ip && canonical_range.contains(ip))
+                    {
+                        let _ = disconnect_with_message(
+                            &self.p2p_control,
+                            *peer_index,
+                            &format!("Ban peer {}, reason: {}", addr.ip(), reason),
+                        );
+                    }
                 }
             })
         });
@@ -1603,6 +1728,55 @@ impl NetworkController {
     }
 }
 
+/// Disconnect a session without sending a disconnect message, falling back to an
+/// async task (or bounded retry off-runtime) if tentacle's command queue is full.
+pub(crate) fn disconnect_session(
+    control: &ServiceControl,
+    peer_index: SessionId,
+) -> Result<(), SendErrorKind> {
+    match control.disconnect(peer_index) {
+        Ok(()) => Ok(()),
+        Err(SendErrorKind::WouldBlock) => {
+            let async_control: ServiceAsyncControl = control.clone().into();
+            #[cfg(not(target_family = "wasm"))]
+            {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        if let Err(err) = async_control.disconnect(peer_index).await {
+                            debug!("Async disconnect failed {:?}, error: {:?}", peer_index, err);
+                        }
+                    });
+                    return Ok(());
+                }
+                let now = Instant::now();
+                loop {
+                    thread::sleep(P2P_TRY_SEND_INTERVAL);
+                    match control.disconnect(peer_index) {
+                        Ok(()) => return Ok(()),
+                        Err(SendErrorKind::WouldBlock) => {
+                            if Instant::now().saturating_duration_since(now) > P2P_SEND_TIMEOUT {
+                                warn!("Disconnect peer {:?} timeout", peer_index);
+                                return Err(SendErrorKind::WouldBlock);
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                p2p::runtime::spawn(async move {
+                    if let Err(err) = async_control.disconnect(peer_index).await {
+                        debug!("Async disconnect failed {:?}, error: {:?}", peer_index, err);
+                    }
+                });
+                Ok(())
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 // Send an optional message before disconnect a peer
 pub(crate) fn disconnect_with_message(
     control: &ServiceControl,
@@ -1612,13 +1786,19 @@ pub(crate) fn disconnect_with_message(
     if !message.is_empty() {
         let data = Bytes::from(message.as_bytes().to_vec());
         // Must quick send, otherwise this message will be dropped.
-        control.quick_send_message_to(
+        // Best-effort only: never abort the disconnect if the send queue is full.
+        if let Err(err) = control.quick_send_message_to(
             peer_index,
             SupportProtocols::DisconnectMessage.protocol_id(),
             data,
-        )?;
+        ) {
+            debug!(
+                "Send disconnect message to {:?} failed: {:?}",
+                peer_index, err
+            );
+        }
     }
-    control.disconnect(peer_index)
+    disconnect_session(control, peer_index)
 }
 
 pub(crate) async fn async_disconnect_with_message(
@@ -1629,13 +1809,19 @@ pub(crate) async fn async_disconnect_with_message(
     if !message.is_empty() {
         let data = Bytes::from(message.as_bytes().to_vec());
         // Must quick send, otherwise this message will be dropped.
-        control
+        if let Err(err) = control
             .quick_send_message_to(
                 peer_index,
                 SupportProtocols::DisconnectMessage.protocol_id(),
                 data,
             )
-            .await?;
+            .await
+        {
+            debug!(
+                "Send disconnect message to {:?} failed: {:?}",
+                peer_index, err
+            );
+        }
     }
     control.disconnect(peer_index).await
 }

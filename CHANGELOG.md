@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.211.0](https://github.com/nervosnetwork/ckb/compare/v0.210.0...v0.211.0) - 2026-12-28
+
+### Added
+
+- *(tx-pool)* bound network and dry-run verification CPU time (by @zhangsoledad)
+
+### Changed
+
+- bump to v0.211.0 (by @eval-exec)
+- rename yangby-cryptape to chaoticlonghair in CHANGELOG (#5388) (by @eval-exec)
+- *(deps)* upgrade faster-hex to 2.0 (#5381) (by @zhangsoledad)
+- Trigger Multica review from /review comments (#5379) (by @gpBlockchain)
+- *(deps)* relax ckb-rocksdb version requirement (#5361) (by @eval-exec)
+- *(deps)* upgrade faster-hex to 1.0 (#5339) (by @zhangsoledad)
+- release (#5305) (by @nervos-bot[bot])
+- Merge tag 'v0.210.0' into develop (by @eval-exec)
+- Auto sync up to private repo (#5332) (by @chenyukang)
+
+### Fixed
+
+- *(network)* upgrade tentacle to 0.7.8 for ProtocolError delivery and guard bans to InvalidData (by @eval-exec)
+- *(network)* enforce per-protocol decoded payload limits (by @eval-exec)
+- *(tx-pool)* check time-relative constraints on tip updates and template assembly (by @Officeyutong)
+- *(verification)* report a missing ancestor instead of panicking on median time (by @chenyukang)
+- *(tx-pool)* keep package statistics and admission consistent (by @zhangsoledad)
+- *(script)* use strict validation mode in tx pool and update ckb-vm to 0.24.16 (by @mohanson)
+- *(relay)* deduplicate and validate relayed transaction bodies (by @chenyukang)
+- *(deps)* resolve RustSec advisories and sync audit config (#5416) (by @eval-exec)
+- *(deps)* update url for RUSTSEC-2026-0592 (#5390) (by @chenyukang)
+- *(deps)* resolve recent RustSec advisories (RUSTSEC-2026-0487 through -0531) (#5378) (by @eval-exec)
+- *(deps)* update tokio to 1.53.3 for RUSTSEC-2026-0386 (#5363) (by @chenyukang)
+- *(deps)* resolve recent RustSec advisories (RUSTSEC-2026-0381, 0382, 0346-0349) (#5358) (by @eval-exec)
+- fix security policy (#5342) (by @chenyukang)
+- fix dependency security audit (#5333) (by @chenyukang)
+- Fix workflow for exact matching repo (#5331) (by @chenyukang)
+- *(deps)* bump h2 to 0.4.17 (RUSTSEC-2026-0258) (#5309) (by @changshenhan)
+
+### Removed
+
+- remove preview chain (#5365) (by @eval-exec)
+- remove network alert module (#5304) (by @chenyukang)
+
+### Contributors
+
+- @eval-exec
+- @Officeyutong
+- @chenyukang
+- @zhangsoledad
+- @mohanson
+- @gpBlockchain
+- @nervos-bot[bot]
+- @changshenhan
+
 ## [0.210.0](https://github.com/nervosnetwork/ckb/compare/v0.207.0...v0.210.0) - 2026-07-14
 
 ### Changed
