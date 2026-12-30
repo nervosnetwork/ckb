@@ -7,12 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.211.0](https://github.com/nervosnetwork/ckb/compare/v0.210.0...v0.211.0) - 2026-12-28
+
+### Added
+
+- *(tx-pool)* bound network and dry-run verification CPU time (by @zhangsoledad)
+
+### Changed
+
+- bump to v0.211.0 (by @eval-exec)
+- rename yangby-cryptape to chaoticlonghair in CHANGELOG (#5388) (by @eval-exec)
+- *(deps)* upgrade faster-hex to 2.0 (#5381) (by @zhangsoledad)
+- Trigger Multica review from /review comments (#5379) (by @gpBlockchain)
+- *(deps)* relax ckb-rocksdb version requirement (#5361) (by @eval-exec)
+- *(deps)* upgrade faster-hex to 1.0 (#5339) (by @zhangsoledad)
+- release (#5305) (by @nervos-bot[bot])
+- Merge tag 'v0.210.0' into develop (by @eval-exec)
+- Auto sync up to private repo (#5332) (by @chenyukang)
+
 ### Fixed
 
-- A header that builds on the descendant of an expired orphan made the median-time walk reach a
-  header the node no longer has and panicked the sync task, which shuts the node down. The walk
-  now reports the missing ancestor and the header is treated as temporarily invalid, so it is
-  retried instead of killing the node. `get_block_median_time` returns `null` for such a block.
+- *(network)* upgrade tentacle to 0.7.8 for ProtocolError delivery and guard bans to InvalidData (by @eval-exec)
+- *(network)* enforce per-protocol decoded payload limits (by @eval-exec)
+- *(tx-pool)* check time-relative constraints on tip updates and template assembly (by @Officeyutong)
+- *(verification)* report a missing ancestor instead of panicking on median time (by @chenyukang)
+- *(tx-pool)* keep package statistics and admission consistent (by @zhangsoledad)
+- *(script)* use strict validation mode in tx pool and update ckb-vm to 0.24.16 (by @mohanson)
+- *(relay)* deduplicate and validate relayed transaction bodies (by @chenyukang)
+- *(deps)* resolve RustSec advisories and sync audit config (#5416) (by @eval-exec)
+- *(deps)* update url for RUSTSEC-2026-0592 (#5390) (by @chenyukang)
+- *(deps)* resolve recent RustSec advisories (RUSTSEC-2026-0487 through -0531) (#5378) (by @eval-exec)
+- *(deps)* update tokio to 1.53.3 for RUSTSEC-2026-0386 (#5363) (by @chenyukang)
+- *(deps)* resolve recent RustSec advisories (RUSTSEC-2026-0381, 0382, 0346-0349) (#5358) (by @eval-exec)
+- fix security policy (#5342) (by @chenyukang)
+- fix dependency security audit (#5333) (by @chenyukang)
+- Fix workflow for exact matching repo (#5331) (by @chenyukang)
+- *(deps)* bump h2 to 0.4.17 (RUSTSEC-2026-0258) (#5309) (by @changshenhan)
+
+### Removed
+
+- remove preview chain (#5365) (by @eval-exec)
+- remove network alert module (#5304) (by @chenyukang)
+
+### Contributors
+
+- @eval-exec
+- @Officeyutong
+- @chenyukang
+- @zhangsoledad
+- @mohanson
+- @gpBlockchain
+- @nervos-bot[bot]
+- @changshenhan
 
 ## [0.210.0](https://github.com/nervosnetwork/ckb/compare/v0.207.0...v0.210.0) - 2026-07-14
 
@@ -206,7 +252,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Features
 
-- #4477: (experimental) optional fee estimator with different algorithms (@chaoticlonghair)
+- #4477: (experimental) optional fee estimator with different algorithms (@yangby-cryptape)
 - #4683: Small WASM support (@driftluo)
 - #4729: Default listen on ws port (@driftluo)
 - #4741: Let old config node open ws listen by default (@driftluo)
@@ -402,14 +448,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
-- #4192: Incorrect and inadequate checks of sync message (@chaoticlonghair)
+- #4192: Incorrect and inadequate checks of sync message (@yangby-cryptape)
 - #4199: Fix orphan pool for long pending tx issues (@chenyukang)
 - #4221: Fix typos (@xiaolou86)
 - #4218: Fix VM version select (@driftluo)
 
     This is a breaking change: b:consensus
 
-- #4255: No chain_root in 1st block of the MMR activated epoch (@chaoticlonghair)
+- #4255: No chain_root in 1st block of the MMR activated epoch (@yangby-cryptape)
 - #4258: Fix concurrency issue for RBF (@chenyukang)
 - #4270: Resolve empty filter related message bug (@quake)
 
@@ -440,7 +486,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Bug Fixes
 
 - #4172: Fix `ckb-hash` depends `blake2b-ref` multiple times (@eval-exec)
-- #4171 **light-client:** Could not check MMR for fork chains (@chaoticlonghair)
+- #4171 **light-client:** Could not check MMR for fork chains (@yangby-cryptape)
 - #4182: Should only return main chain data (@quake)
 - #4208: Fix orphan pool issue for long pending tx (@chenyukang)
 
@@ -463,7 +509,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - #3980 **rpc: (BREAKING)** Set `jsonrpc::Ratio` as the type of `threshold` field for `DeploymentsInfo` and `Deployment` (@eval-exec)
 - #3988: Update ckb-vm to v0.24.0 (@mohanson)
 - #3996: Suspend support in spawn syscalls (@xxuejie)
-- #4002: Let crate `ckb-hash` support `no-std` (@chaoticlonghair)
+- #4002: Let crate `ckb-hash` support `no-std` (@yangby-cryptape)
 - #4097 **consensus: (BREAKING)** `epoch_duration_target` now affects epoch length in `Dummy` mode (@eval-exec)
 - #4126: Notify dummy miner for new work (@quake)
 
@@ -551,7 +597,7 @@ BREAKING: Light Client Protocol Softfork Activation in Mainnet
 - #3860: Improve `ScriptError::InvalidCodeHash` when code_hash can't be resolved (@eval-exec)
 - #3869: Replace opentelemetry by tikv/rust-prometheus (@eval-exec)
 - #3893: Fix CKB command line usage test case by bats-core/bats (@eval-exec)
-- #3890 **light-client:** Let the function that builds filter data to be standalone (@chaoticlonghair)
+- #3890 **light-client:** Let the function that builds filter data to be standalone (@yangby-cryptape)
 
 ## [v0.108.1](https://github.com/nervosnetwork/ckb/compare/v0.108.0...v0.108.1) (2023-04-04)
 
@@ -596,7 +642,7 @@ BREAKING: Light Client Protocol Softfork Activation in Mainnet
 - #3746: Get_fee_rate_statics compatibility (@zhangsoledad)
 - #3750: Notify message blocking (@zhangsoledad)
 - #3757: Fee_rate statistics target limit (@zhangsoledad)
-- #3763 **rpc:** Return the cycles of the first non-cellbase transaction as cellbase's cycles (@chaoticlonghair)
+- #3763 **rpc:** Return the cycles of the first non-cellbase transaction as cellbase's cycles (@yangby-cryptape)
 - #3769: Disable ckb-miner notify mode by default (@zhangsoledad)
 - #3773: Fix comment typos (@StrayLittlePunk)
 - #3794: Fix missing information in ckb version (@doitian)
@@ -617,8 +663,8 @@ BREAKING: Light Client Protocol Softfork Activation in Mainnet
 
 ### Bug Fixes
 
-- #3675 **light-client:** Subtract overflow when try to get chain root for genesis block (@chaoticlonghair)
-- #3697 **light-client:** Do not skip the genesis block for last state proofs (@chaoticlonghair)
+- #3675 **light-client:** Subtract overflow when try to get chain root for genesis block (@yangby-cryptape)
+- #3697 **light-client:** Do not skip the genesis block for last state proofs (@yangby-cryptape)
 - #3698 **tx-pool:** Potential leaks when MaximumAncestors occurs (@zhangsoledad)
 - #3706 **tx-pool:** Fix tx-pool potential inconsistent after reorg occurs (@zhangsoledad)
 - #3705 **indexer:** Indexer CPU usage (@zhangsoledad)
@@ -637,7 +683,7 @@ BREAKING: Light Client Protocol Softfork Activation in Mainnet
 
 - #3672: Add rpc `estimate_cycles` (@zhangsoledad)
 - #3650: Bump ckb-vm to v0.22.0 (@mohanson)
-- #3664: Decrease max memory and increase speed, during chain root mmr migration (@chaoticlonghair)
+- #3664: Decrease max memory and increase speed, during chain root mmr migration (@yangby-cryptape)
 - #3665: Remove `block_filter_enable` option (@quake)
 
     Two configuration options (`block_filter_enable` and `support_protocols`) are conflicting.
@@ -725,7 +771,7 @@ BREAKING: Light Client Protocol Softfork Activation in Mainnet
 
 - #3231: Check listen port occupancy (@driftluo)
 - #3261: Tuning the locator algorithm (@driftluo)
-- #3254: Port to aarch64, and provide official binary when release (@chaoticlonghair)
+- #3254: Port to aarch64, and provide official binary when release (@yangby-cryptape)
 - #3134: Ckb2021 on rust2021 (@zhangsoledad)
 
 ### Bug Fixes
@@ -747,13 +793,13 @@ BREAKING: Light Client Protocol Softfork Activation in Mainnet
 ### Features
 
 - #3229: Script group consistent execution order (@zhangsoledad)
-- #3170 **rpc:** Add a method to remove a transaction from tx-pool (@chaoticlonghair)
+- #3170 **rpc:** Add a method to remove a transaction from tx-pool (@yangby-cryptape)
 
 ## [v0.101.2](https://github.com/nervosnetwork/ckb/compare/v0.101.1...v0.101.2) (2021-12-02)
 
 ### Features
 
-- #3185: Add a syscall to pause the script execution (only enabled in tests) (@chaoticlonghair)
+- #3185: Add a syscall to pause the script execution (only enabled in tests) (@yangby-cryptape)
 - #3174: Delay txs during hardfork (@zhangsoledad)
 - #3175: Retain candidate uncle until next epoch (@zhangsoledad)
 - #3194: Resumable rpc tx submit (@zhangsoledad)
@@ -773,7 +819,7 @@ BREAKING: Light Client Protocol Softfork Activation in Mainnet
 
 ### Bug Fixes
 
-- #3129 **hardfork:** Tx-pool clear statistical data before re-run all transactions (@chaoticlonghair)
+- #3129 **hardfork:** Tx-pool clear statistical data before re-run all transactions (@yangby-cryptape)
 - #3115: Remove tx hash from Relayer#tx_filter when it was rejected (@quake)
 - #3143: Limit proposal respond size (@driftluo)
 
@@ -799,10 +845,10 @@ BREAKING: Light Client Protocol Softfork Activation in Mainnet
 - #3058: Ignore proposal window on vm version selection (@driftluo)
 - #3068: Block-template test (@zhangsoledad)
 - #3059: Graceful shutdown (@zhangsoledad)
-- #3079: Don't use cache if tx-pool does re-org process during hardfork (@chaoticlonghair)
+- #3079: Don't use cache if tx-pool does re-org process during hardfork (@yangby-cryptape)
 - #3077: Fix declared cycles check (@zhangsoledad)
 - #3055: Resolve rpc `calculate_dao_maximum_withdraw` issue (@quake)
-- #3090: Tx-pool refreshes caches with the incorrect VM version after hardfork (@chaoticlonghair)
+- #3090: Tx-pool refreshes caches with the incorrect VM version after hardfork (@yangby-cryptape)
 - #3094: Fix inflight block potential memory bloat issues (@driftluo)
 - #3093: Resolve inflight proposals memory bloat issue (@quake)
 - #3110: Fix pending compact block memory bloat on abnormal flow (@driftluo)
@@ -821,15 +867,15 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
 ### Features
 
-- #2715 **hardfork:** ckb2021 hardfork features (@chaoticlonghair)
+- #2715 **hardfork:** ckb2021 hardfork features (@yangby-cryptape)
 
     See <https://github.com/nervosnetwork/rfcs/pull/242>
 
-- #2756 **hardfork:** Ckb2021 hardfork features (vm related part) (@chaoticlonghair)
+- #2756 **hardfork:** Ckb2021 hardfork features (vm related part) (@yangby-cryptape)
 
     See <https://github.com/nervosnetwork/rfcs/pull/242>
 
-  - #2818 **hardfork:** Change field "hash_type" to an enumerated type (@chaoticlonghair)
+  - #2818 **hardfork:** Change field "hash_type" to an enumerated type (@yangby-cryptape)
 
         **BREAKING CHANGES**: Revert breaking changes which were introduced in #2756.
 
@@ -837,29 +883,29 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
     See <https://github.com/nervosnetwork/rfcs/pull/234>
 
-- #2797 **hardfork:** Reject vm1 lock script before hardfork started to keep compatible with old clients (@chaoticlonghair)
+- #2797 **hardfork:** Reject vm1 lock script before hardfork started to keep compatible with old clients (@yangby-cryptape)
 
-- #2798 **hardfork:** Remove the header deps immature rule (@chaoticlonghair)
+- #2798 **hardfork:** Remove the header deps immature rule (@yangby-cryptape)
 
         See [CKB-RFCs PR 240: RFC: Remove header deps immature rule](https://github.com/nervosnetwork/rfcs/pull/240)
 
 - #2819: Only send notifications when service is stated (@zhangsoledad)
 - #2817: Prepend the binary version to BlockAssemblerConfig message (@quake)
 - #2821: Change default `OutputsValidator` to `well_known_scripts_only` (@quake)
-- #2792 **hardfork:** Verify the epoch in since more strictly (@chaoticlonghair)
+- #2792 **hardfork:** Verify the epoch in since more strictly (@yangby-cryptape)
 
   - A transaction with since absolute (or relative) epoch is valid only if `epoch_index` is less than `epoch_length` or both `epoch_index` and `epoch_length` are zero.
   - Using rational number operations for both since absolute epoch and since relative epoch.
 
     See more in <https://github.com/nervosnetwork/rfcs/pull/223>
 
-- #2776 **hardfork:** Rename JSON RPC field "uncles_hash" to "extra_hash" (@chaoticlonghair)
+- #2776 **hardfork:** Rename JSON RPC field "uncles_hash" to "extra_hash" (@yangby-cryptape)
 - #2799: Resumeble verification, which removes the cycles limit to relay tx (@zhangsoledad)
 - #2846: Dial bootnode randomly (@driftluo)
-- #2854: Better tips for "migrate" subcomamnd (@chaoticlonghair)
+- #2854: Better tips for "migrate" subcomamnd (@yangby-cryptape)
 - #2849: Remove old version peer from peer store on fork (@driftluo)
 - #2641: Add network protocol config (@quake)
-- #2879 **hardfork:** Add a new field "hardfork_features" to the return of RPC method "get_consensus" (@chaoticlonghair)
+- #2879 **hardfork:** Add a new field "hardfork_features" to the return of RPC method "get_consensus" (@yangby-cryptape)
 - #2913: Upgrade hyper, and ckb-vm (@driftluo)
 - #2656: Persistent tx-pool data into a file when it has been shutdown (@quake)
 - #2921: Reduce cellbase maturity on staging spec (@keroro520)
@@ -884,21 +930,21 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
     Originally, only the data in the largest group was considered, but now it is changed to traverse at least half of the groups
 
 - #3012: Fix dummy miner solve (@driftluo)
-- #3011: Shouldn't override the `log.file` after touch it (@chaoticlonghair)
+- #3011: Shouldn't override the `log.file` after touch it (@yangby-cryptape)
 - #2787: Put migration version (@zhangsoledad)
 - #2829: Fix peer store evict (@driftluo)
-- #2833: Display full path for deprecated fields in warning messages (@chaoticlonghair)
+- #2833: Display full path for deprecated fields in warning messages (@yangby-cryptape)
 - #2856: Touch `last_txs_updated_at` in tx pool (@zhangsoledad)
 - #2857: Fix the status marking problem of header sync (@driftluo)
-- #2877: Don't panic when the database is created by a higher version executable binary (@chaoticlonghair)
+- #2877: Don't panic when the database is created by a higher version executable binary (@yangby-cryptape)
 - #2894: There may be competition between header sync and eviction (@driftluo)
-- #2897 **metrics:** There is no reactor running (@chaoticlonghair)
+- #2897 **metrics:** There is no reactor running (@yangby-cryptape)
 - #2906: Try traverse all unknown parent hash (@driftluo)
 - #2923: Callback potentially incorrect trigger on concurrent context (@zhangsoledad)
 - #2924 **test:** Make sure testnode graceful shutdown basic sync (@zhangsoledad)
 - #2934: Fix stream body read (@driftluo)
 - #2932: Persisted test wait tx-pool ready (@zhangsoledad)
-- #2950 **reset-data:** The argument `--network-peer-store` couldn't work (@chaoticlonghair)
+- #2950 **reset-data:** The argument `--network-peer-store` couldn't work (@yangby-cryptape)
 - #2971: Snapshot cycles calculation (@zhangsoledad)
 
 ### Improvements
@@ -911,11 +957,11 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
 - #2707: Use KeyedPriorityQueue to replace BTreeMap/HashSet (@quake)
 
-- #2791: Verify the epoch in block headers explicitly (@chaoticlonghair)
+- #2791: Verify the epoch in block headers explicitly (@yangby-cryptape)
 
     The data of epoch in bytes is not same as the `EpochNumberWithFraction`, which causes a few unintended consequences.
 
-- #2822: Compatibility policy for configuration files (@chaoticlonghair)
+- #2822: Compatibility policy for configuration files (@yangby-cryptape)
 
   - Deny unknown configuration items.
 
@@ -933,7 +979,7 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
 - #2770: Use community contributed site for script error codes (@doitian)
 
-- #2779: Give an unique id to each global runtime thread (@chaoticlonghair)
+- #2779: Give an unique id to each global runtime thread (@yangby-cryptape)
 
 - #3006 **rpc:** Change struct from "TxPoolVerbosity" to "TxPoolEntries… (@chanhsu001)
 
@@ -941,7 +987,7 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
 - #2841: Remove redudant `as_ref` (@doitian)
 - #2863: Avoid duplicate cell check (@zhangsoledad)
-- #2870: Replace metrics-rs with opentelemetry-rust (@chaoticlonghair)
+- #2870: Replace metrics-rs with opentelemetry-rust (@yangby-cryptape)
 - #2925: Enum tuple struct (@zhangsoledad)
 - #2948: Remove dependency on tempfile in ckb-resource (@chanhsu001)
 - #2982: Regex new is expensive (@driftluo)
@@ -953,8 +999,8 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
 - #2847: Dial bootnode randomly (@driftluo)
 - #2871: Fix the status marking problem of header sync to 0.43 (@driftluo)
-- #2893: Don't panic when the database is created by a higher version executable binary (@chaoticlonghair)
-- #2897 **metrics:** There is no reactor running (@chaoticlonghair)
+- #2893: Don't panic when the database is created by a higher version executable binary (@yangby-cryptape)
+- #2897 **metrics:** There is no reactor running (@yangby-cryptape)
 - #2895: There may be competition between header sync and eviction (@driftluo)
 - #2917: Try traverse all unknown parent hash (@driftluo)
 
@@ -1003,7 +1049,7 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
 ### Bug Fixes
 
-- #2620: The arc of timestamp in tx-pool controller become incorrect after clean (@chaoticlonghair)
+- #2620: The arc of timestamp in tx-pool controller become incorrect after clean (@yangby-cryptape)
 
 - #2629: Readonly for migrate check (@zhangsoledad)
 
@@ -1030,7 +1076,7 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
 ### Features
 
-- #2503: Customize chain spec for dev chains and update few preset params (@chaoticlonghair)
+- #2503: Customize chain spec for dev chains and update few preset params (@yangby-cryptape)
 
   - Set `permanent_difficulty_in_dummy` to `true` as default for dev chains.
   - Allow users to create different dev chains by customizing genesis message.
@@ -1039,7 +1085,7 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
         If no timestamp is provided, use current timestamp.
   - Display genesis hash after CKB direcotry created.
 
-- #2571: Request the approval for database migrations (@chaoticlonghair)
+- #2571: Request the approval for database migrations (@yangby-cryptape)
 - #2604: Allow miner http basic authorization (@driftluo)
 - #2569: Add rpc `generate_block_with_template` to IntegrationTest rpc module (@quake)
 
@@ -1058,7 +1104,7 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
   - **Workaround**: Manually call `CompactRange()` for the range to delete, this approach can solve the problem.
 
 - #2595: Set `prepare_for_bulk_load` option for migration (@zhangsoledad)
-- #2611: Smaller block status map during IBD (@chaoticlonghair)
+- #2611: Smaller block status map during IBD (@yangby-cryptape)
 
 ## [v0.40.0](https://github.com/nervosnetwork/ckb/compare/v0.39.0...v0.40.0) (2021-02-23)
 
@@ -1083,19 +1129,19 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
 ### Bug Fixes
 
-- #2455: Relay and sync should be order independent (@chaoticlonghair)
+- #2455: Relay and sync should be order independent (@yangby-cryptape)
 
     Fix #2450.
 
-- #2484: Don't do sync before sync connected (@chaoticlonghair)
+- #2484: Don't do sync before sync connected (@yangby-cryptape)
 
     This issue was introduced since #2455.
 
-- #2458: Fix potential failure in integration test TransactionRelayLowFeeRate (@chaoticlonghair)
-- #2454: Fix the log output of integration tests and output more logs (@chaoticlonghair)
-- #2502: Skip RUSTSEC-2020-0095 temporarily (@chaoticlonghair)
+- #2458: Fix potential failure in integration test TransactionRelayLowFeeRate (@yangby-cryptape)
+- #2454: Fix the log output of integration tests and output more logs (@yangby-cryptape)
+- #2502: Skip RUSTSEC-2020-0095 temporarily (@yangby-cryptape)
 - #2521: Fix wasm build by locking tempfile (@doitian)
-- #2523: Network should work without enabling the module in RPC (@chaoticlonghair)
+- #2523: Network should work without enabling the module in RPC (@yangby-cryptape)
 - #2537: Allow dail self (@driftluo)
 
 ### Improvements
@@ -1124,15 +1170,15 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
     Add command `ckb migrate --check`. If migration is in need 0 will be return，otherwise 64.
 
-- #2379: Let the consensus params `orphan_rate_target` to be configurable (@chaoticlonghair)
+- #2379: Let the consensus params `orphan_rate_target` to be configurable (@yangby-cryptape)
 
 ### Bug Fixes
 
-- #2394: Some crates invalidly assumes the memory layout of `std::net::SocketAddr` (@chaoticlonghair)
+- #2394: Some crates invalidly assumes the memory layout of `std::net::SocketAddr` (@yangby-cryptape)
 - #2389: Upgrade CKB VM to fix memmap security warning (@xxuejie)
-- #2387: Skip RUSTSEC-2020-0077 temporarily (@chaoticlonghair)
-- #2392: Skip RUSTSEC-2020-0082 temporarily since not affected (@chaoticlonghair)
-- #2350: The description for the low fee rate error (@chaoticlonghair)
+- #2387: Skip RUSTSEC-2020-0077 temporarily (@yangby-cryptape)
+- #2392: Skip RUSTSEC-2020-0082 temporarily since not affected (@yangby-cryptape)
+- #2350: The description for the low fee rate error (@yangby-cryptape)
 
     The first parameter is the minimum transaction fee, not the fee rate.
 
@@ -1141,7 +1187,7 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
 ### Improvements
 
-- #2386: Replace `failure` by `thiserror` and `anyhow` (@chaoticlonghair)
+- #2386: Replace `failure` by `thiserror` and `anyhow` (@yangby-cryptape)
 
     [RUSTSEC-2020-0036: `failure`: `failure` is officially deprecated/unmaintained](https://rustsec.org/advisories/RUSTSEC-2020-0036.html)
 
@@ -1173,14 +1219,14 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
 ### Improvements
 
-- #2312: Use cargo-deny to replace cargo-audit (@chaoticlonghair)
+- #2312: Use cargo-deny to replace cargo-audit (@yangby-cryptape)
 
 ## [v0.37.0](https://github.com/nervosnetwork/ckb/compare/v0.36.0...v0.37.0) (2020-10-20)
 
 ### Features
 
 - #2270 **rpc:** Rework rpc doc (@doitian)
-- #2299: Add a default RocksDB options file (@chaoticlonghair)
+- #2299: Add a default RocksDB options file (@yangby-cryptape)
 
     The default options file limits the maximum memory usage.
 
@@ -1209,7 +1255,7 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
 - #2285: Fix the problem of disconnection caused by uncertainty (@driftluo)
 - #2283: Resolve network background service cleanup issue when rpc tcp server is on (@quake)
-- #2298: Skip RUSTSEC-2020-0043 temporarily (@chaoticlonghair)
+- #2298: Skip RUSTSEC-2020-0043 temporarily (@yangby-cryptape)
 
 ### Improvements
 
@@ -1234,12 +1280,12 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 ### Features
 
 - #2276: Improve database migration progress display (@zhangsoledad)
-- #2199: Add metrics service (@chaoticlonghair)
+- #2199: Add metrics service (@yangby-cryptape)
 
     [How to enable the metrics service](https://github.com/nervosnetwork/ckb/blob/0db57dafaad73efbfcf5330ec289efba94fd6975/util/metrics-config/src/lib.rs#L5-L22)
 
 - #2243: Refactor identify network protocol by removing `Both` (@driftluo)
-- #2239: Support to control memory usage for header map (@chaoticlonghair)
+- #2239: Support to control memory usage for header map (@yangby-cryptape)
 - #2248: Add verbosity param to chain related rpc (@quake)
 
     This PR adds an optional `verbosity` param to chain related rpc, returns data in hex format without calculated hash values, it will improve performance in some scenarios.
@@ -1247,7 +1293,7 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 ### Bug Fixes
 
 - #2283: Resolve network background service cleanup issue when rpc tcp server is on. (@quake)
-- #2266: Use forked metrics and forked sentry to fix RUSTSEC-2020-0041 temporarily (@chaoticlonghair)
+- #2266: Use forked metrics and forked sentry to fix RUSTSEC-2020-0041 temporarily (@yangby-cryptape)
 - #2212: Advance last_common_header even the peer is worse than us (@keroro520)
 - #2238: Tx-pool block_on async oneshot (@zhangsoledad)
 
@@ -1259,7 +1305,7 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
 ### Improvements
 
-- #2220: Split logger config and service (@chaoticlonghair)
+- #2220: Split logger config and service (@yangby-cryptape)
 - #2213: Reduce useless field and reduce get time call (@driftluo)
 - #2245 **logger:** Replace lazy_static with once_cell (@zhangsoledad)
 - #2229: Rewrite the ping network protocol (@driftluo)
@@ -1314,20 +1360,20 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
     Added `active`, `connections` and `protocols` fields to `local_node_info`.
 
-- #2159: Load db options from a file; support configuring column families (@chaoticlonghair)
-- #2175: Support multiple file loggers in `ckb.toml` (@chaoticlonghair)
-- #2182: Take full control of main logger filter via RPC (@chaoticlonghair)
+- #2159: Load db options from a file; support configuring column families (@yangby-cryptape)
+- #2175: Support multiple file loggers in `ckb.toml` (@yangby-cryptape)
+- #2182: Take full control of main logger filter via RPC (@yangby-cryptape)
 
 ### Bug Fixes
 
-- #2158: Panic if db options is empty (@chaoticlonghair)
-- #2157: The option of db path doesn't work (@chaoticlonghair)
-- #2177: Fix the lenient logger filter parser (@chaoticlonghair)
+- #2158: Panic if db options is empty (@yangby-cryptape)
+- #2157: The option of db path doesn't work (@yangby-cryptape)
+- #2177: Fix the lenient logger filter parser (@yangby-cryptape)
 - #2134: Update proposal table after chain reorg (@zhangsoledad)
 
     Previously, proposal-table update not considered in chain rollback, it's almost impossible to happen in hashrate-based chain. But can be triggered by `truncate` RPC.
 
-- #2197: Should exit with error code when setup failed (@chaoticlonghair)
+- #2197: Should exit with error code when setup failed (@yangby-cryptape)
 
     Issue: if the config was malformed and an error was thrown in `setup_app`, the process wouldn't exit.
 
@@ -1339,9 +1385,9 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
     Storage structs `HeaderView`, `EpochExt` and `TransactionInfo` are fixed size, we should use molecule `struct` instead of `table`, it reduces storage size and improves the performance a little bit.
 
-- #2150: Don't query store twice in method chaining (@chaoticlonghair)
-- #2151: Reduce times of querying header map (@chaoticlonghair)
-- #2147: Don't cache all data of header map in memory during IBD (@chaoticlonghair)
+- #2150: Don't query store twice in method chaining (@yangby-cryptape)
+- #2151: Reduce times of querying header map (@yangby-cryptape)
+- #2147: Don't cache all data of header map in memory during IBD (@yangby-cryptape)
 - #2154: Split chain iter (@zhangsoledad)
 - #2153: Decoupling migration from db (@zhangsoledad)
 
@@ -1349,7 +1395,7 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
     This PR proposal split migration.
 
 - #2163: Add HeaderProvider trait and split DataLoader to smaller trait (@quake)
-- #1988: Use a new method to detect headers sync timeout (@chaoticlonghair)
+- #1988: Use a new method to detect headers sync timeout (@yangby-cryptape)
 
     To avoid possible performance issues on headers synchronization.
 
@@ -1388,7 +1434,7 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
     This PR implements an adaptive scheduler based on past data, removing most of the redundant calculations.
 
-- #2145: Don't cache all block status in memory (@chaoticlonghair)
+- #2145: Don't cache all block status in memory (@yangby-cryptape)
 
     When a node is start from number 0, it will sync all headers at first, then the `block_status_map` will be full quickly.
     Then, along with the block sync, all data in `block_status_map` will be removed.
@@ -1396,8 +1442,8 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
     But when another new-started node try to sync data from this node, this node will fetch all block statuses from database and insert them into `block_status_map` without deletions. And full block status will store in memory until the node is shutdown.
 
-- #2113: Change logger filter dynamically via RPC (@chaoticlonghair)
-- #2036: Monitor rocksdb memory usages in logs (optional; default: disable) (@chaoticlonghair)
+- #2113: Change logger filter dynamically via RPC (@yangby-cryptape)
+- #2036: Monitor rocksdb memory usages in logs (optional; default: disable) (@yangby-cryptape)
 - #2114: Add command to generate peer id (@driftluo)
 
     ```
@@ -1474,7 +1520,7 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
     To eliminate large dependences of `ckb-app-config`, this PR moved all config related structs to this crate and reversed dependencies of other crates
 
-- #2091: Logger filter parse crate name leniently (@chaoticlonghair)
+- #2091: Logger filter parse crate name leniently (@yangby-cryptape)
 
 ## [v0.32.2](https://github.com/nervosnetwork/ckb/compare/v0.32.1...v0.32.2) (2020-06-15)
 
@@ -1500,9 +1546,9 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 ### Bug Fixes
 
 - nervosnetwork/tentacle#218: Fix FutureTask signals memory leak (@TheWaWaR)
-- #2039: Use wrong function to get a slice to decode ping messages (@chaoticlonghair)
-- #2035: Remove unsupport configurations in Cargo.toml (@chaoticlonghair)
-- #2054: Fix a typo of a thread name (@chaoticlonghair)
+- #2039: Use wrong function to get a slice to decode ping messages (@yangby-cryptape)
+- #2035: Remove unsupport configurations in Cargo.toml (@yangby-cryptape)
+- #2054: Fix a typo of a thread name (@yangby-cryptape)
 - #2074: Orphan block pool deadlock (@quake)
 - #2075: Fix collaboration issues between two protocol (@driftluo)
 - #2063: Should use an empty peer store when failed to load data from file (@quake)
@@ -1516,7 +1562,7 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 
 ### Bug Fixes
 
-- [GHSA-q669-2vfg-cxcg](https://github.com/nervosnetwork/ckb/security/advisories/GHSA-q669-2vfg-cxcg): Fix undefined behavior that dereference an unaligned pointer. (@chaoticlonghair)
+- [GHSA-q669-2vfg-cxcg](https://github.com/nervosnetwork/ckb/security/advisories/GHSA-q669-2vfg-cxcg): Fix undefined behavior that dereference an unaligned pointer. (@yangby-cryptape)
 
 ## [v0.31.0](https://github.com/nervosnetwork/ckb/compare/v0.30.2...v0.31.0) (2020-04-02)
 
@@ -1536,13 +1582,13 @@ This version contains the [fork features in ckb2021](https://github.com/nervosne
 - #1955: Bump CKB VM to fix a performance regression (@xxuejie)
 - #1948: Use module disable error instead of method not found (@driftluo)
 - #1956: Replace rocksdb wrapper (@zhangsoledad)
-- #1946: Use same allocator for all (@chaoticlonghair)
-- #1940: Add a feature to enable jemalloc profiling (@chaoticlonghair)
+- #1946: Use same allocator for all (@yangby-cryptape)
+- #1940: Add a feature to enable jemalloc profiling (@yangby-cryptape)
 - #1881: Remove memory cellset (@zhangsoledad)
 - #1923: Network upgrade to async (@driftluo)
 - #1978: Built-in miner should support https RPC URL (@quake)
 - #1958: Log more sync and relay metrics (@keroro520)
-- #1992: Add an option to control how many blocks the miner has to mine (@chaoticlonghair)
+- #1992: Add an option to control how many blocks the miner has to mine (@yangby-cryptape)
 
     ```bash
     ckb miner -C . --limit 10 # Exit after 10 nonces found
@@ -1582,7 +1628,7 @@ Reset Aggron the testnet genesis hash to
 
 ### Features
 
-- #1848: Add a new json rpc method `get_block_economic_state` (@chaoticlonghair)
+- #1848: Add a new json rpc method `get_block_economic_state` (@yangby-cryptape)
 
     Replace the JSON-RPC method [`get_cellbase_output_capacity_details`].
 
@@ -1613,7 +1659,7 @@ Reset Aggron the testnet genesis hash to
 - #1916: Transaction should be relayed when node connects peers (@quake)
 - #1921: Estimate_fee RPC error msg (@jjyr)
 - #1922: `CKBProtocolContext#connected_peers` should filter peers by protocol id (@quake)
-- #1950: Fix incorrect error messages for JSON uints (@chaoticlonghair)
+- #1950: Fix incorrect error messages for JSON uints (@yangby-cryptape)
 
 ## [v0.29.0](https://github.com/nervosnetwork/ckb/compare/v0.28.0...v0.29.0) (2020-02-26)
 
@@ -1729,7 +1775,7 @@ Reset Aggron the testnet genesis hash to
     Move the main chain shortcut from `get_locator` to `get_ancestor`, there are bunch functions other than `get_locator` call `get_ancestor` directly, this change saves many DB queries when the base block on main chain.
 
 - #1853: Update error message and prompt of ckb init subcommand (@ashchan)
-- #1849: No debug symbols as default and add a command to build with debug symbols (@chaoticlonghair)
+- #1849: No debug symbols as default and add a command to build with debug symbols (@yangby-cryptape)
 
 ## [v0.25.2](https://github.com/nervosnetwork/ckb/compare/v0.25.1...v0.25.2) (2019-11-17)
 
@@ -1797,7 +1843,7 @@ Embed lina chain spec
 - #1770: Skip cellbase short-id collision validation (@quake)
 - #1791: Error message on calculate dao max withdraw (@driftluo)
 - #1792: Add missing type script in RPC (@driftluo)
-- #1804: Retrieve few burned ckb in genesis block (@chaoticlonghair)
+- #1804: Retrieve few burned ckb in genesis block (@yangby-cryptape)
 - #1805: Proposal table bound (@zhangsoledad)
 - #1801: Calculate interest with older withdraw header (@keroro520)
 
@@ -1972,7 +2018,7 @@ Embed lina chain spec
 
 - #1641: Script cycle adjustments (@xxuejie)
 
-- #1646: Use epoch as the basic maturity unit (@chaoticlonghair)
+- #1646: Use epoch as the basic maturity unit (@yangby-cryptape)
 
     Cellbase outputs can be used after 4 epochs.
 
@@ -2034,7 +2080,7 @@ Embed lina chain spec
 
     Reference: <https://github.com/ethereum/wiki/wiki/JSON-RPC#hex-value-encoding>
 
-- #1559: Block serialized size should not include uncles proposals serialized size (@chaoticlonghair)
+- #1559: Block serialized size should not include uncles proposals serialized size (@yangby-cryptape)
 - #1592: RPC returns errors on unknown request fields. (@TheWaWaR)
 
 ### Features
@@ -2086,7 +2132,7 @@ Embed lina chain spec
 - #1519: Indexer store should lock the state when syncing data (@quake)
 - #1548: Consensus constructor should init epoch reward from parameter. (@doitian)
 - #1555: Fix orphan block race storage (@keroro520)
-- #1562: Block serialized size should not include uncles proposals serialized size (@chaoticlonghair)
+- #1562: Block serialized size should not include uncles proposals serialized size (@yangby-cryptape)
 - #1590: Fix genesis DAO satoshi gift incorrect calculation (@jjyr)
 - #1588: Fix potential inconsistency (@zhangsoledad)
 
@@ -2096,7 +2142,7 @@ Embed lina chain spec
 ### Improvements
 
 - #1352: Conduct GCD before rational ops (@u2)
-- #1486: Use Byte32 to replace the majority of H256 (@chaoticlonghair)
+- #1486: Use Byte32 to replace the majority of H256 (@yangby-cryptape)
 - #1520: Resolve indexer store performance issue (@quake)
 - #1485: Compact Block only includes uncle blocks hash (@u2)
 
@@ -2172,7 +2218,7 @@ Embed lina chain spec
 - #1415: Ignore genesis cellbase maturity rule (@TheWaWaR)
 - #1427: Upgrade system cells with dep group support (@TheWaWaR)
 - #1356: Refactor transaction structure, split deps into cell deps and header deps. (@TheWaWaR)
-- #1249: New serialization (@chaoticlonghair)
+- #1249: New serialization (@yangby-cryptape)
 - #1317: Fill get peers RPC version field (@driftluo)
 
     BREAKING CHANGE: identify message adds a new field
@@ -2202,7 +2248,7 @@ Embed lina chain spec
 ### Bug Fixes
 
 - #1267: Header verifier uses the wrong header resolver (@u2)
-- #1282: Byte index is not a char boundary for non-ASCII char (@chaoticlonghair)
+- #1282: Byte index is not a char boundary for non-ASCII char (@yangby-cryptape)
 - #1268: Node should not reject the compact block which is in a worse fork (@u2)
 - #1306: Network should not retry dialing on failed address (@jjyr)
 - #1310: Compact block median time is wrong (@u2)
@@ -2295,7 +2341,7 @@ Embed lina chain spec
 - #1203: Add bootnode mode (@driftluo)
 - #1213: Remove `block_number` from API `BlockMedianTimeContext::block_median_time` (@keroro520)
 - #1215: Alert notify script (@jjyr)
-- #1212: Partition nonce for miners who use multi-threads (@chaoticlonghair)
+- #1212: Partition nonce for miners who use multi-threads (@yangby-cryptape)
 - #1225: Log found block as info when stderr is not tty (@doitian)
 - #1230: Use `tokio_threadpool::blocking` to handle heavy future task (@TheWaWaR)
 - #1232: IBD with whitelist (@driftluo)
@@ -2314,7 +2360,7 @@ Embed lina chain spec
 
     This is a breaking change: b:consensus
 
-- #1032 **storage:** Use flatbuffer instead of bincode in storage (@chaoticlonghair)
+- #1032 **storage:** Use flatbuffer instead of bincode in storage (@yangby-cryptape)
 - #1301: Add RPC `get_cellbase_output_capacity_details` (@u2)
 
 ### Bug Fixes
@@ -2359,7 +2405,7 @@ Embed lina chain spec
 
 - #1238: Build.rs failed without git dir (@doitian)
 - #1247: Skiplist test use `gen_range` the wrong way (@TheWaWaR)
-- #1251: There is an incorrect deserialization in indexer (@chaoticlonghair)
+- #1251: There is an incorrect deserialization in indexer (@yangby-cryptape)
 - #1272: Clean status of new inserted block (@keroro520)
 
     fix: Clear the newly inserted block from block_status_map.
@@ -2435,7 +2481,7 @@ Embed lina chain spec
 ### Features
 
 - #937: Initial windows support (@xxuejie)
-- #931: Add a function to select all tx-hashes from storage for a block (@chaoticlonghair)
+- #931: Add a function to select all tx-hashes from storage for a block (@yangby-cryptape)
 - #910: Implement the alert system in CKB for urgent situation (@jjyr)
 
     This is a breaking change: b:p2p, b:rpc
@@ -2516,7 +2562,7 @@ This version is not compatible with v0.13.0, please init a new CKB directory.
 
 - #908: Peers handle disconnect (@keroro520)
 - #891: Secp256k1 multisig (@jjyr)
-- #845: Limit TXO set memory usage (@chaoticlonghair)
+- #845: Limit TXO set memory usage (@yangby-cryptape)
 
     This is a breaking change: b:database
 
@@ -2533,13 +2579,13 @@ This version is not compatible with v0.13.0, please init a new CKB directory.
 
     tweak `block_cycles_limit` and `min_block_interval`
 
-- #897: Wrap the log macros to fix ill formed macros (@chaoticlonghair)
+- #897: Wrap the log macros to fix ill formed macros (@yangby-cryptape)
 
     And, we have to update the log filters, add prefix `ckb-` for all our crates.
 
 - #919: Synchronizer and relayer share BlocksInflight (@keroro520)
-- #924: Add a transaction error `InsufficientCellCapacity` (@chaoticlonghair)
-- #926: Make a better error message for miner when method not found (@chaoticlonghair)
+- #924: Add a transaction error `InsufficientCellCapacity` (@yangby-cryptape)
+- #926: Make a better error message for miner when method not found (@yangby-cryptape)
 - #961: Display miner worker status (@quake)
 
     BREAKCHANGE: config file `ckb-miner.toml` changed
@@ -2702,10 +2748,10 @@ This version is not compatible with v0.13.0, please init a new CKB directory.
 
     This is a breaking change: b:consensus
 
-    This is a bug reported by @chaoticlonghair. Right now we didn't assign proper cycles for EBREAK, which might lead to potential bugs.
+    This is a bug reported by @yangby-cryptape. Right now we didn't assign proper cycles for EBREAK, which might lead to potential bugs.
 
 - #886: Integration test cycle calc (@zhangsoledad)
-- fix: Cuckoo cycle verification bug (@chaoticlonghair)
+- fix: Cuckoo cycle verification bug (@yangby-cryptape)
 - #825: Filter out p2p field in address (@TheWaWaR)
 - #826: Ban peer deadlock (@TheWaWaR)
 - #829 **docker:** Fix docker problems found in rylai (@doitian)
@@ -2759,7 +2805,7 @@ This version is not compatible with v0.13.0, please init a new CKB directory.
 - #690: Use script to generate rpc doc (@keroro520)
 - #701: Remove always success code hash (@xxuejie)
 - #703: Stringify numbers in rpc (@keroro520)
-- #709: Database save positions of CellOutputs in Transaction (@chaoticlonghair)
+- #709: Database save positions of CellOutputs in Transaction (@yangby-cryptape)
 - #720: Move DryRuResult into jsonrpc-types (@keroro520)
 
   - Move `DryRunResult` into jsonrpc-types
@@ -2775,7 +2821,7 @@ This version is not compatible with v0.13.0, please init a new CKB directory.
     Transactions have to appear after any transactions upon which they depend
 
 - #731: Use `future_task` to avoid blocking (@jjyr)
-- #735: Panic if it's likely to reach a deadlock (@chaoticlonghair)
+- #735: Panic if it's likely to reach a deadlock (@yangby-cryptape)
 - #742: Verify uncle max proposals limit (@zhangsoledad)
 - #736: Transaction since field support epoch-based verification rule (@jjyr)
 - #745: Genesis block customization (@doitian)
@@ -2789,7 +2835,7 @@ This version is not compatible with v0.13.0, please init a new CKB directory.
 
 ### Bug Fixes
 
-- #643: A bug caused by merging a stale branch (@chaoticlonghair)
+- #643: A bug caused by merging a stale branch (@yangby-cryptape)
 - #641: Spec consensus params (@zhangsoledad)
 - #652: epoch init (@zhangsoledad)
 - #655: Use the String alias type EpochNumber (@ashchan)
@@ -2833,13 +2879,13 @@ This version is not compatible with v0.13.0, please init a new CKB directory.
 ### Improvements
 
 - #729: stop processing all relay messages on IBD mod and avoiding compact block message flood (@quake)
-- #640: calculate some hashes when constructing (@chaoticlonghair)
+- #640: calculate some hashes when constructing (@yangby-cryptape)
 - #734: refactor block verification (@zhangsoledad)
 - #634: avoiding unnecessary store lookup and trait bound tweak (@quake)
-- #591: specify different structs for JSON-RPC requests and responses (@chaoticlonghair)
+- #591: specify different structs for JSON-RPC requests and responses (@yangby-cryptape)
 - #659: move VM config from chain spec to CKB config file (@xxuejie)
-- #657: remove ProposalShortId hash and Proposals root (@chaoticlonghair)
-- #668: store transaction hashes into database to avoid computing them again (@chaoticlonghair)
+- #657: remove ProposalShortId hash and Proposals root (@yangby-cryptape)
+- #668: store transaction hashes into database to avoid computing them again (@yangby-cryptape)
 - #706: improve core type fmt debug (@zhangsoledad)
 - #715: rename staging to proposed and remove trace RPC (@zhangsoledad)
 - #724: don't repeat resolve tx when calculate tx fee (@zhangsoledad)
@@ -2863,7 +2909,7 @@ This version is not compatible with v0.13.0, please init a new CKB directory.
 
 ### Features
 
-- #631: add a new rpc: `get_block_by_number` (@chaoticlonghair)
+- #631: add a new rpc: `get_block_by_number` (@yangby-cryptape)
 - #628: inspect and test well-known hashes (@doitian)
 - #623: add syscall for loading transaction hash (@xxuejie)
 - #599: Use DNS txt records for peer address seeding (optional) (@TheWaWaR)
@@ -2871,12 +2917,12 @@ This version is not compatible with v0.13.0, please init a new CKB directory.
 - #598: add RPC `tx_pool_info` to get transaction pool information (@TheWaWaR)
 - #586: Relay transaction by hash (@TheWaWaR)
 - #582: Verify genesis on startup (@keroro520)
-- #570: check if the data in database is compatible with the program (@chaoticlonghair)
-- #569: check if genesis hash in config file was same as 0th block hash in db (@chaoticlonghair)
+- #570: check if the data in database is compatible with the program (@yangby-cryptape)
+- #569: check if genesis hash in config file was same as 0th block hash in db (@yangby-cryptape)
 - #559: add panic logger hook (@keroro520)
 - #554: support ckb prof command (@jjyr)
 - #551: FeeCalculator get transaction from cache priori (@keroro520)
-- #528: capacity uses unit shannon which is `10e-8` CKBytes (@chaoticlonghair)
+- #528: capacity uses unit shannon which is `10e-8` CKBytes (@yangby-cryptape)
 
 ### Bug Fixes
 
@@ -2931,7 +2977,7 @@ This version is not compatible with v0.13.0, please init a new CKB directory.
 ### Bug Fixes
 
 - #510: fix VM hang bug for certain invalid programs (@xxuejie)
-- #509: fix incorrect occupied capacity computation for `Script` (@chaoticlonghair)
+- #509: fix incorrect occupied capacity computation for `Script` (@yangby-cryptape)
 - #480: fix Transaction interface behavior inconsistency (@driftluo)
 - #497: correct `send_transaction` rpc error message for unknown input or dep (@quake)
 - #477: fix mining dependent txs in one block (@jjyr)
@@ -2941,12 +2987,12 @@ This version is not compatible with v0.13.0, please init a new CKB directory.
 - #455: fix Sqlite can not start (@TheWaWaR)
 - #439: fix mining bug caused by type changes in RPC (@xxuejie)
 - #437: RPC `local_node_info` returns duplicated addr (@rink1969)
-- #418: try to repair a corrupted rocksdb automatically (@chaoticlonghair)
+- #418: try to repair a corrupted rocksdb automatically (@yangby-cryptape)
 - #414: clear tx verify cache when chain reorg (@zhangsoledad)
 
 ### Features
 
-- #501: add parameters to control the block generation rate in dummy mode (@chaoticlonghair)
+- #501: add parameters to control the block generation rate in dummy mode (@yangby-cryptape)
 - #503: rpc resolve tx from pending and staging (@driftluo)
 - #481: configurable cellbase maturity (@zhangsoledad)
 - #473: cellbase maturity verification (@u2)
@@ -2960,7 +3006,7 @@ This version is not compatible with v0.13.0, please init a new CKB directory.
 ### Improvements
 
 - #504: refactor: check peers is_banned without query db (@jjyr)
-- #476: modify jsonrpc types (@chaoticlonghair)
+- #476: modify jsonrpc types (@yangby-cryptape)
 
   - chore: let all jsonrpc types be public (for client)
   - feat: change all u64 fields in RPC to String and hide internal Script struct
