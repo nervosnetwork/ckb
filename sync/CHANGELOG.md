@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.4](https://github.com/nervosnetwork/ckb/compare/ckb-sync-v1.3.3...ckb-sync-v1.3.4) - 2026-12-30
+
+### Changed
+
+- *(sync)* avoid intermediate relay response vectors (#5432) (by @nkysg)
+- *(sync)* simplify transaction request queue handling (#5421) (by @nkysg)
+
+### Fixed
+
+- *(sync)* skip disconnected transaction relay peers (found by DST) (#5422) (by @nkysg)
+- *(tx-pool)* remove the ban exemption for ARGV_TOO_LONG (#5458) (by @mohanson)
+- *(sync)* verify sync and relay completion by block hash (#5454) (by @nkysg)
+- *(sync)* wait for the tx-pool tip before submitting the relay transaction (#5453) (by @chenyukang)
+- *(sync)* cover peer lifecycle, retry boundaries and relay penalties (#5455) (by @nkysg)
+- *(sync)* refresh first transaction request time and atomically throttle GetHeaders (#5428) (by @nkysg)
+- *(sync)* stop block downloader when queue closes (#5429) (by @nkysg)
+- *(sync)* make relayer mock context thread-safe (#5424) (by @nkysg)
+
+### Contributors
+
+- @nkysg
+- @mohanson
+- @chenyukang
+
 ## [1.3.3](https://github.com/nervosnetwork/ckb/compare/ckb-sync-v1.3.2...ckb-sync-v1.3.3) - 2026-09-28
 
 ### Changed
