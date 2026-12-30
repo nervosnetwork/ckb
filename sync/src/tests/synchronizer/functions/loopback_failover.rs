@@ -21,13 +21,19 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 struct Source {
     sync: Synchronizer,
-    requests: mpsc::Sender<Vec<packed::Byte32>>,
-    disconnect_on_request: bool,
+    requests: mpsc::Sender<(PeerIndex, Vec<packed::Byte32>)>,
+    disconnect_on_request: Option<mpsc::Sender<()>>,
 }
 
 #[async_trait]
 impl CKBProtocolHandler for Source {
     async fn init(&mut self, _: BoxedCKBProtocolContext) {}
+
+    async fn disconnected(&mut self, _: BoxedCKBProtocolContext, _: PeerIndex) {
+        if let Some(done) = self.disconnect_on_request.take() {
+            done.send(()).unwrap();
+        }
+    }
 
     async fn received(&mut self, nc: BoxedCKBProtocolContext, peer: PeerIndex, bytes: Bytes) {
         match packed::SyncMessageReader::from_slice(&bytes)
@@ -46,7 +52,7 @@ impl CKBProtocolHandler for Source {
                     .iter()
                     .map(|hash| hash.to_entity())
                     .collect();
-                if self.disconnect_on_request {
+                if self.disconnect_on_request.is_some() {
                     nc.async_disconnect(peer, "primary offline").await.unwrap();
                 } else {
                     assert_eq!(
@@ -54,7 +60,7 @@ impl CKBProtocolHandler for Source {
                         Status::ok()
                     );
                 }
-                self.requests.send(hashes).unwrap();
+                self.requests.send((peer, hashes)).unwrap();
             }
             _ => {}
         }
@@ -121,6 +127,20 @@ impl Drop for Endpoint {
 
 #[test]
 fn late_backup_receives_getblocks_over_loopback() {
+    check_recovery(Recovery::Backup);
+}
+
+#[test]
+fn reconnecting_same_tip_peer_resumes_block_downloads() {
+    check_recovery(Recovery::Reconnect);
+}
+
+enum Recovery {
+    Backup,
+    Reconnect,
+}
+
+fn check_recovery(recovery: Recovery) {
     let _clock_lock = crate::tests::SYNC_TEST_CLOCK.lock();
     let genesis = Consensus::default()
         .genesis_block()
@@ -129,16 +149,19 @@ fn late_backup_receives_getblocks_over_loopback() {
         .build();
     let consensus = ConsensusBuilder::default().genesis_block(genesis).build();
     let (_chain, client_store, client) = start_chain(Some(consensus.clone()));
-    let (chain_a, store_a, sync_a) = start_chain(Some(consensus.clone()));
-    let (chain_b, store_b, sync_b) = start_chain(Some(consensus));
-    for height in 1..=3 {
-        insert_block(chain_a.chain_controller(), &store_a, height.into(), height);
-        insert_block(chain_b.chain_controller(), &store_b, height.into(), height);
-    }
+    let start_source = || {
+        let (chain, store, sync) = start_chain(Some(consensus.clone()));
+        for height in 1..=3 {
+            insert_block(chain.chain_controller(), &store, height.into(), height);
+        }
+        (chain, store, sync)
+    };
+    let (_primary_chain, primary_store, primary_sync) = start_source();
     let expected: Vec<_> = (1..=3)
-        .map(|n| store_b.store().get_block_hash(n).unwrap())
+        .map(|n| primary_store.store().get_block_hash(n).unwrap())
         .collect();
-    assert_eq!(store_a.snapshot().tip_hash(), store_b.snapshot().tip_hash());
+    let tip = primary_store.snapshot().tip_hash();
+    let backup = matches!(recovery, Recovery::Backup).then(start_source);
     // Keep peer stores alive until the runtime has stopped all service tasks.
     let network_dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -149,17 +172,20 @@ fn late_backup_receives_getblocks_over_loopback() {
     let client_state = Arc::clone(client.shared());
     let client = Endpoint::start(&rt, network_dir.path().join("client"), Box::new(client));
     let (tx, primary_requests) = mpsc::channel();
+    let (done, disconnected) = mpsc::channel();
     let primary = Endpoint::start(
         &rt,
         network_dir.path().join("primary"),
         Box::new(Source {
-            sync: sync_a,
+            sync: primary_sync,
             requests: tx,
-            disconnect_on_request: true,
+            disconnect_on_request: Some(done),
         }),
     );
     client.dial(&primary);
-    assert_eq!(primary_requests.recv_timeout(TIMEOUT).unwrap(), expected);
+    let (first_session, hashes) = primary_requests.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(hashes, expected);
+    disconnected.recv_timeout(TIMEOUT).unwrap();
     let deadline = Instant::now() + TIMEOUT;
     while !client_state.state().peers().state.is_empty() {
         assert!(Instant::now() < deadline, "primary still connected");
@@ -167,23 +193,35 @@ fn late_backup_receives_getblocks_over_loopback() {
     }
     assert_eq!(client_store.snapshot().tip_number(), 0);
 
-    let (tx, backup_requests) = mpsc::channel();
-    let backup = Endpoint::start(
-        &rt,
-        network_dir.path().join("backup"),
-        Box::new(Source {
-            sync: sync_b,
-            requests: tx,
-            disconnect_on_request: false,
-        }),
-    );
-    backup.dial(&client);
-    assert_eq!(backup_requests.recv_timeout(TIMEOUT).unwrap(), expected);
+    let backup_endpoint;
+    if let Some((_, ref store, sync)) = backup {
+        assert_eq!(tip, store.snapshot().tip_hash());
+        let (tx, backup_requests) = mpsc::channel();
+        backup_endpoint = Endpoint::start(
+            &rt,
+            network_dir.path().join("backup"),
+            Box::new(Source {
+                sync,
+                requests: tx,
+                disconnect_on_request: None,
+            }),
+        );
+        backup_endpoint.dial(&client);
+        assert_eq!(backup_requests.recv_timeout(TIMEOUT).unwrap().1, expected);
+    } else {
+        // Reuse the same network identity and chain across the two sessions.
+        client.dial(&primary);
+        let (session, hashes) = primary_requests
+            .recv_timeout(TIMEOUT)
+            .expect("missing GetBlocks after reconnect");
+        assert_ne!(session, first_session);
+        assert_eq!(hashes, expected);
+    }
     let deadline = Instant::now() + TIMEOUT;
-    while client_store.snapshot().tip_hash() != store_b.snapshot().tip_hash() {
+    while client_store.snapshot().tip_hash() != tip {
         assert!(
             Instant::now() < deadline,
-            "follower did not reach backup tip"
+            "follower did not reach source tip"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
