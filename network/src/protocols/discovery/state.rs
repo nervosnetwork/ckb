@@ -43,27 +43,41 @@ impl SessionState {
     ) -> SessionState {
         let mut addr_known = AddrKnown::default();
         let remote_addr = if context.session.ty.is_outbound() {
-            let port = context
-                .listens()
+            let is_quic = context
+                .session
+                .address
                 .iter()
-                .flat_map(|address| {
-                    // Verify self is a public node first
-                    // if not, try to make public network nodes broadcast hole punching information
-                    if addr_manager.is_valid_addr(address) {
-                        multiaddr_to_socketaddr(address).map(|socket_addr| socket_addr.port())
-                    } else {
-                        None
-                    }
-                })
-                .next();
+                .any(|p| matches!(p, Protocol::QuicV1));
+            let (version, listen_port) = if is_quic {
+                // Tentacle uses an ephemeral UDP client socket per outbound
+                // QUIC dial, so neither TCP listen-port substitution nor Linux
+                // TCP SO_REUSEPORT applies to QUIC sessions.
+                (FIRST_VERSION, None)
+            } else {
+                let port = context
+                    .listens()
+                    .iter()
+                    .flat_map(|address| {
+                        // Verify self is a public node first
+                        // if not, try to make public network nodes broadcast hole punching information
+                        if addr_manager.is_valid_addr(address) {
+                            multiaddr_to_socketaddr(address).map(|socket_addr| socket_addr.port())
+                        } else {
+                            None
+                        }
+                    })
+                    .next();
+                #[cfg(target_os = "linux")]
+                let version = REUSE_PORT_VERSION;
+                #[cfg(not(target_os = "linux"))]
+                let version = FIRST_VERSION;
+                (version, port)
+            };
 
             let msg = encode(DiscoveryMessage::GetNodes {
-                #[cfg(target_os = "linux")]
-                version: REUSE_PORT_VERSION,
-                #[cfg(not(target_os = "linux"))]
-                version: FIRST_VERSION,
+                version,
                 count: MAX_ADDR_TO_SEND as u32,
-                listen_port: port,
+                listen_port,
                 required_flags: addr_manager.required_flags(),
             });
 
@@ -145,24 +159,32 @@ impl RemoteAddress {
     }
 
     pub(crate) fn change_to_listen(&mut self) {
-        if let RemoteAddress::Init(addr) = self {
+        if let RemoteAddress::Init(addr) = self
+            && !addr.iter().any(|p| matches!(p, Protocol::QuicV1))
+        {
             *self = RemoteAddress::Listen(addr.clone());
         }
     }
 
     pub(crate) fn update_port(&mut self, port: u16) {
         if let RemoteAddress::Init(addr) = self {
+            if addr.iter().any(|p| matches!(p, Protocol::QuicV1)) {
+                return;
+            }
+            let mut updated = false;
             let addr = addr
                 .into_iter()
-                .map(|proto| {
-                    match proto {
-                        // TODO: other transport, UDP for example
-                        Protocol::Tcp(_) => Protocol::Tcp(port),
-                        value => value,
+                .map(|proto| match proto {
+                    Protocol::Tcp(_) => {
+                        updated = true;
+                        Protocol::Tcp(port)
                     }
+                    value => value,
                 })
                 .collect();
-            *self = RemoteAddress::Listen(addr);
+            if updated {
+                *self = RemoteAddress::Listen(addr);
+            }
         }
     }
 }

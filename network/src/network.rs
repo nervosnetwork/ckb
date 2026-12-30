@@ -21,7 +21,9 @@ use crate::services::{
     dump_peer_store::DumpPeerStoreService, outbound_peer::OutboundPeerService,
     protocol_type_checker::ProtocolTypeCheckerService,
 };
-use crate::{Behaviour, CKBProtocol, Peer, PeerIndex, ProtocolId, ServiceControl};
+use crate::{
+    Behaviour, CKBProtocol, Peer, PeerIndex, ProtocolId, ServiceControl, multiaddr_to_ip_socketaddr,
+};
 use ckb_app_config::{NetworkConfig, SupportProtocol, default_support_all_protocols};
 use ckb_logger::{debug, error, info, trace, warn};
 use ckb_spawn::Spawn;
@@ -44,7 +46,7 @@ use p2p::{
         TargetSession,
     },
     traits::ServiceHandle,
-    utils::{extract_peer_id, is_reachable, multiaddr_to_socketaddr},
+    utils::{extract_peer_id, is_reachable},
     yamux::config::Config as YamuxConfig,
 };
 use rand::prelude::IteratorRandom;
@@ -104,8 +106,8 @@ impl NetworkState {
             .iter()
             .chain(config.public_addresses.iter())
             .cloned()
-            .filter_map(|mut addr| match multiaddr_to_socketaddr(&addr) {
-                Some(socket_addr) if !is_reachable(socket_addr.ip()) => None,
+            .filter_map(|mut addr| match multiaddr_to_ip_socketaddr(&addr) {
+                Some(socket_addr) if !config.discovery_local_address && !is_reachable(socket_addr.ip()) => None,
                 _ => {
                     match extract_peer_id(&addr) {
                         Some(peer_id) if peer_id != local_peer_id => {
@@ -167,8 +169,12 @@ impl NetworkState {
             .iter()
             .chain(config.public_addresses.iter())
             .cloned()
-            .filter_map(|mut addr| match multiaddr_to_socketaddr(&addr) {
-                Some(socket_addr) if !is_reachable(socket_addr.ip()) => None,
+            .filter_map(|mut addr| match multiaddr_to_ip_socketaddr(&addr) {
+                Some(socket_addr)
+                    if !config.discovery_local_address && !is_reachable(socket_addr.ip()) =>
+                {
+                    None
+                }
                 _ => {
                     if extract_peer_id(&addr).is_none() {
                         addr.push(Protocol::P2P(Cow::Borrowed(local_peer_id.as_bytes())));
@@ -421,6 +427,11 @@ impl NetworkState {
         submit: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
         let denied = || Error::Dial(format!("ignore dialing addr {addr}"));
+        if self.config.proxy.proxy_url.is_some() && matches!(find_type(addr), TransportType::QuicV1)
+        {
+            debug!("Do not dial QUIC addr when proxy is configured: {}", addr);
+            return Err(denied());
+        }
         let Some(peer_id) = extract_peer_id(addr) else {
             error!("Do not dial addr without peer id, addr: {}", addr);
             return Err(denied());
@@ -502,24 +513,28 @@ impl NetworkState {
         }
     }
 
-    fn dial(&self, control: &ServiceControl, addr: Multiaddr, feeler: bool) {
+    pub(crate) fn try_dial(&self, control: &ServiceControl, addr: Multiaddr, feeler: bool) -> bool {
         let target = TargetProtocol::Single(SupportProtocols::Identify.protocol_id());
-        if let Err(err) = self.dial_inner(&addr, feeler, || {
+        match self.dial_inner(&addr, feeler, || {
             control.dial(addr.clone(), target)?;
             Ok(())
         }) {
-            debug!("dial error: {err}");
+            Ok(()) => true,
+            Err(err) => {
+                debug!("dial error: {err}");
+                false
+            }
         }
     }
 
     /// Dial just identify protocol
     pub fn dial_identify(&self, p2p_control: &ServiceControl, addr: Multiaddr) {
-        self.dial(p2p_control, addr, false);
+        self.try_dial(p2p_control, addr, false);
     }
 
     /// Dial just feeler protocol
     pub fn dial_feeler(&self, p2p_control: &ServiceControl, addr: Multiaddr) {
-        self.dial(p2p_control, addr, true);
+        self.try_dial(p2p_control, addr, true);
     }
 
     /// add observed address for identify protocol
@@ -879,8 +894,11 @@ impl NetworkService {
             identify_announce.1.clone(),
             identify_announce.2,
         );
+        let identify_global_ip_only = !config.discovery_local_address;
         let identify_meta = SupportProtocols::Identify.build_meta_with_service_handle(move || {
-            ProtocolHandle::Callback(Box::new(IdentifyProtocol::new(identify_callback)))
+            ProtocolHandle::Callback(Box::new(
+                IdentifyProtocol::new(identify_callback).global_ip_only(identify_global_ip_only),
+            ))
         });
         protocol_metas.push(identify_meta);
 
@@ -992,6 +1010,22 @@ impl NetworkService {
         {
             service_builder = service_builder.upnp(config.upnp);
 
+            // Tentacle's SOCKS5 proxy only applies to TCP/WS transports, not
+            // QUIC's UDP endpoint. Only configure QUIC when no proxy is set, or
+            // when a QUIC listener is explicitly requested (outbound QUIC dials
+            // are still blocked in `NetworkState::dial_inner` whenever
+            // `proxy_url` is configured).
+            let has_quic_listen = config
+                .listen_addresses
+                .iter()
+                .any(|addr| matches!(find_type(addr), TransportType::QuicV1));
+            if config.proxy.proxy_url.is_none() || has_quic_listen {
+                service_builder =
+                    service_builder.quic_config(p2p::quic::config::QuicConfig::default());
+            } else {
+                info!("proxy is configured; disabling outbound QUIC transport");
+            }
+
             // set proxy and onion config
 
             if let Some(proxy_url) = &config.proxy.proxy_url {
@@ -1088,12 +1122,17 @@ impl NetworkService {
                     }
 
                     match find_type(multi_addr) {
+                        // This loop only installs TCP socket transformers. QUIC
+                        // owns its UDP endpoint and is configured through
+                        // `quic_config`, so QUIC listen addresses are skipped
+                        // here.
+                        TransportType::QuicV1 => continue,
                         TransportType::Tcp => {
                             // only bind once
                             if matches!(init, BindType::Tcp) {
                                 continue;
                             }
-                            if let Some(addr) = multiaddr_to_socketaddr(multi_addr) {
+                            if let Some(addr) = p2p::utils::multiaddr_to_socketaddr(multi_addr) {
                                 let bind_fn = move |socket: p2p::service::TcpSocket,
                                                     ctxt: p2p::service::TransformerContext| {
                                     bind_fn_with_addr(socket, ctxt, addr)
@@ -1107,7 +1146,7 @@ impl NetworkService {
                             if matches!(init, BindType::Ws) {
                                 continue;
                             }
-                            if let Some(addr) = multiaddr_to_socketaddr(multi_addr) {
+                            if let Some(addr) = p2p::utils::multiaddr_to_socketaddr(multi_addr) {
                                 let bind_fn = move |socket: p2p::service::TcpSocket,
                                                     ctxt: p2p::service::TransformerContext| {
                                     bind_fn_with_addr(socket, ctxt, addr)
@@ -1144,11 +1183,39 @@ impl NetworkService {
             Box::pin(protocol_type_checker_service) as Pin<Box<_>>,
         ];
         if config.outbound_peer_service_enabled() {
+            // Transports this node is able to dial, primary transport first.
+            // The `transport_type` argument is the caller's "primary" transport
+            // (defaulting to TCP). Any additional transports configured through
+            // `listen_addresses` (e.g. WS) are appended, and QUIC is dialable
+            // whenever no SOCKS5 proxy is configured (`quic_config` is set and
+            // tentacle creates a one-shot client endpoint per dial, so no QUIC
+            // listen address is required for outbound QUIC connections). When a
+            // proxy is configured, direct QUIC dials are disabled until QUIC
+            // supports the proxy.
+            let mut transport_types: Vec<TransportType> = vec![transport_type];
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let proxy_enabled = config.proxy.proxy_url.is_some();
+                for addr in &config.listen_addresses {
+                    let ty = find_type(addr);
+                    if proxy_enabled && matches!(ty, TransportType::QuicV1) {
+                        continue;
+                    }
+                    if !transport_types.contains(&ty) {
+                        transport_types.push(ty);
+                    }
+                }
+                if !proxy_enabled && !transport_types.contains(&TransportType::QuicV1) {
+                    transport_types.push(TransportType::QuicV1);
+                }
+            }
+
+            // A single service shares the dial budget across all transports.
             let outbound_peer_service = OutboundPeerService::new(
                 Arc::clone(&network_state),
                 p2p_service.control().to_owned().into(),
                 Duration::from_secs(config.connect_outbound_interval_secs),
-                transport_type,
+                transport_types,
             );
             bg_services.push(Box::pin(outbound_peer_service) as Pin<Box<_>>);
         };
@@ -1187,21 +1254,29 @@ impl NetworkService {
 
         // get bootnodes
         // try get addrs from peer_store, if peer_store have no enough addrs then use bootnodes
+        let proxy_enabled = config.proxy.proxy_url.is_some();
+        let allow_addr =
+            |addr: &Multiaddr| !proxy_enabled || !matches!(find_type(addr), TransportType::QuicV1);
         let bootnodes = self.network_state.with_peer_store_mut(|peer_store| {
             let count = max((config.max_outbound_peers >> 1) as usize, 1);
             let mut addrs: Vec<_> = peer_store
-                .fetch_addrs_to_attempt(count, *target, |_| true)
+                .fetch_addrs_to_attempt(count, *target, |peer_addr| allow_addr(&peer_addr.addr))
                 .into_iter()
                 .map(|paddr| paddr.addr)
                 .collect();
             // tried to re-connect to anchors on startup
-            let anchors: Vec<_> = peer_store.mut_anchors().drain().collect();
+            let anchors: Vec<_> = peer_store
+                .mut_anchors()
+                .drain()
+                .filter(|addr| allow_addr(addr))
+                .collect();
             addrs.extend(anchors);
             // Get bootnodes randomly
             let bootnodes = self
                 .network_state
                 .bootnodes
                 .iter()
+                .filter(|addr| allow_addr(addr))
                 .choose_multiple(&mut rand::thread_rng(), count.saturating_sub(addrs.len()))
                 .into_iter()
                 .cloned();
@@ -1467,7 +1542,7 @@ impl NetworkController {
     fn disconnect_peers_in_ip_range(&self, address: IpNetwork, reason: &str) {
         self.network_state.with_peer_registry(|reg| {
             reg.peers().iter().for_each(|(peer_index, peer)| {
-                if let Some(addr) = multiaddr_to_socketaddr(&peer.connected_addr)
+                if let Some(addr) = multiaddr_to_ip_socketaddr(&peer.connected_addr)
                     && address.contains(addr.ip())
                 {
                     let _ = disconnect_with_message(
@@ -1660,6 +1735,8 @@ pub enum TransportType {
     Ws,
     /// Wss only on wasm
     Wss,
+    /// QUIC V1
+    QuicV1,
 }
 
 #[allow(dead_code)]
@@ -1669,9 +1746,31 @@ pub(crate) fn find_type(addr: &Multiaddr) -> TransportType {
     iter.find_map(|proto| match proto {
         Protocol::Ws => Some(TransportType::Ws),
         Protocol::Wss => Some(TransportType::Wss),
+        Protocol::QuicV1 => Some(TransportType::QuicV1),
         _ => None,
     })
     .unwrap_or(TransportType::Tcp)
+}
+
+#[cfg(test)]
+mod transport_type_tests {
+    use super::{TransportType, find_type};
+    use p2p::multiaddr::Multiaddr;
+
+    #[test]
+    fn find_transport_type() {
+        let cases = [
+            ("/ip4/127.0.0.1/tcp/8115", TransportType::Tcp),
+            ("/ip4/127.0.0.1/tcp/8115/ws", TransportType::Ws),
+            ("/ip4/127.0.0.1/tcp/8115/wss", TransportType::Wss),
+            ("/ip4/127.0.0.1/udp/8116/quic-v1", TransportType::QuicV1),
+        ];
+
+        for (raw_addr, expected) in cases {
+            let addr: Multiaddr = raw_addr.parse().expect("valid multiaddr");
+            assert_eq!(find_type(&addr), expected);
+        }
+    }
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -1756,5 +1855,39 @@ mod dial_tests {
         state.dial_inner(&addr, true, || Ok(())).unwrap();
         assert!(state.dialing_addrs.read().contains_key(&peer));
         assert!(state.peer_registry.read().is_feeler(&addr));
+    }
+
+    #[test]
+    fn dial_blocks_quic_when_proxy_is_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = NetworkConfig {
+            path: dir.path().to_owned(),
+            ..Default::default()
+        };
+        config.proxy.proxy_url = Some("socks5://127.0.0.1:9050".to_owned());
+        let state = NetworkState::from_config(config).unwrap();
+
+        let peer = PeerId::random();
+        let quic_addr: Multiaddr =
+            format!("/ip4/127.0.0.1/udp/8115/quic-v1/p2p/{}", peer.to_base58())
+                .parse()
+                .unwrap();
+        let tcp_addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/8115/p2p/{}", peer.to_base58())
+            .parse()
+            .unwrap();
+
+        for feeler in [false, true] {
+            assert!(
+                state
+                    .dial_inner(&quic_addr, feeler, || panic!("QUIC dial must be blocked"))
+                    .is_err()
+            );
+            assert!(state.dialing_addrs.read().is_empty());
+            assert!(!state.peer_registry.read().is_feeler(&quic_addr));
+        }
+
+        // TCP dials are still permitted (and will route through tcp_proxy_config).
+        state.dial_inner(&tcp_addr, false, || Ok(())).unwrap();
+        assert!(state.dialing_addrs.read().contains_key(&peer));
     }
 }
