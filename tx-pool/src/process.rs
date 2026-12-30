@@ -168,14 +168,19 @@ impl TxPoolService {
                         }
                     });
                 }
-                Ok(())
+                Ok(status)
             })
             .await;
 
-        (ret, snapshot)
+        // A tip change during verification can move the transaction from Gap to Proposed.
+        // Notify after releasing the pool lock, using the status used for insertion.
+        if let Ok(submitted_status) = ret {
+            self.notify_block_assembler(submitted_status).await;
+        }
+        (ret.map(|_| ()), snapshot)
     }
 
-    pub(crate) async fn notify_block_assembler(&self, status: TxStatus) {
+    async fn notify_block_assembler(&self, status: TxStatus) {
         if self.should_notify_block_assembler() {
             let message = match status {
                 TxStatus::Fresh => Some(BlockAssemblerMessage::Pending),
@@ -757,8 +762,6 @@ impl TxPoolService {
 
         let (ret, submit_snapshot) = self.submit_entry(tip_hash, entry, status).await;
         try_or_return_with_snapshot!(ret, submit_snapshot);
-
-        self.notify_block_assembler(status).await;
 
         if verify_cache.is_none() {
             // update cache
