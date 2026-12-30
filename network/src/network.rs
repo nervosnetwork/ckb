@@ -238,6 +238,31 @@ impl NetworkState {
         }
     }
 
+    pub(crate) fn handle_protocol_error(
+        &self,
+        control: &ServiceControl,
+        id: SessionId,
+        proto_id: ProtocolId,
+        error: std::io::Error,
+    ) {
+        debug!("ProtocolError({}, {}) {}", id, proto_id, error);
+        // A peer can close the stream while we are writing. Disconnect the
+        // session without penalizing the peer for a failed write.
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            if let Err(err) = control.disconnect(id) {
+                debug!("Disconnect failed {id:?}, error: {err:?}");
+            }
+            return;
+        }
+
+        self.ban_session(
+            control,
+            id,
+            Duration::from_secs(300),
+            format!("ProtocolError id={proto_id}"),
+        );
+    }
+
     pub(crate) fn ban_session(
         &self,
         p2p_control: &ServiceControl,
@@ -632,17 +657,12 @@ impl ServiceHandle for EventHandler {
                 id,
                 proto_id,
                 error,
-            } => {
-                debug!("ProtocolError({}, {}) {}", id, proto_id, error);
-                let message = format!("ProtocolError id={proto_id}");
-                // Ban because misbehave of remote peer
-                self.network_state.ban_session(
-                    &context.control().clone().into(),
-                    id,
-                    Duration::from_secs(300),
-                    message,
-                );
-            }
+            } => self.network_state.handle_protocol_error(
+                &context.control().clone().into(),
+                id,
+                proto_id,
+                error,
+            ),
             ServiceError::SessionTimeout { session_context } => {
                 debug!(
                     "SessionTimeout({}, {})",
