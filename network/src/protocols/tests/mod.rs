@@ -597,7 +597,7 @@ fn test_outbound_peer_quic_fallback_when_tcp_unavailable() {
     )
     .parse()
     .unwrap();
-    let working_quic_addr = server.listen_addr.clone();
+    let working_quic_addr = &server.listen_addr;
 
     let client = net_service_start_with_listen(
         "/test/1".to_string(),
@@ -633,7 +633,7 @@ fn test_outbound_peer_quic_fallback_when_tcp_unavailable() {
             .addr_manager()
             .get(&unavailable_tcp_addr)
             .unwrap();
-        let quic_info = peer_store.addr_manager().get(&working_quic_addr).unwrap();
+        let quic_info = peer_store.addr_manager().get(working_quic_addr).unwrap();
         assert_eq!(tcp_info.attempts_count, 1);
         assert_eq!(
             quic_info.attempts_count, 0,
@@ -653,7 +653,7 @@ fn test_outbound_peer_quic_fallback_when_tcp_unavailable() {
                 .peer_store
                 .lock()
                 .addr_manager()
-                .get(&working_quic_addr)
+                .get(working_quic_addr)
                 .is_some_and(|info| info.last_connected_at_ms > 0)
         }),
         "outbound peer service should give QUIC a turn and verify it when TCP is unavailable"
