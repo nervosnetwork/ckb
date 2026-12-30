@@ -15,7 +15,6 @@ on:
   workflow_dispatch: {}
 
 env:
-  CARGO_NET_GIT_FETCH_WITH_CLI: true
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: full
   RUSTFLAGS: -D warnings
@@ -24,9 +23,6 @@ jobs:
     name: ci_quick_checks_windows
     runs-on: ${{ github.repository_owner == 'nervosnetwork' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)) && 'blacksmith-4vcpu-windows-2025' || 'windows-2022' }}
     steps:
-      - uses: webfactory/ssh-agent@v0.10.0
-        with:
-          ssh-private-key: ${{ secrets.CKB_VM_PRIVATE_DEPLOY_KEY }}
       - name: Free up disk space
         if: ${{ github.repository_owner != 'nervosnetwork' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)) }}
         run: |
@@ -41,7 +37,6 @@ jobs:
         with:
           python-version: "3.x"
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/trust-github-ssh-host
       - name: Cache cargo target
         if: github.event_name == 'pull_request'
         uses: actions/cache@v5

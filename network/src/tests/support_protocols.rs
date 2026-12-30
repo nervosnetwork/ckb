@@ -747,7 +747,7 @@ fn test_inbound_decoded_limit_error_bans_and_disconnects_peer() {
     // Attacker uses a wider Time frame limit (4096 B) so its encoder can emit
     // a compressed 1500 B payload whose wire frame fits victim's 1024 B wire
     // limit and 22x Snappy ratio bound, while exceeding victim's 1023 B decoded
-    // limit (reproducing ckb-private#58).
+    // limit.
     let (_attacker_dir, attacker_state) = test_network_state();
     let attacker_tracker = TrackingHandler::default();
     let attacker_time_meta = CKBProtocol::new(

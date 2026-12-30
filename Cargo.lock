@@ -1986,8 +1986,9 @@ dependencies = [
 
 [[package]]
 name = "ckb-vm"
-version = "0.24.15"
-source = "git+ssh://git@github.com/nervosnetwork/ckb-vm-private?branch=release-0.24#8e046fbaa6095f61c3950fd2ec06c2788bd538b4"
+version = "0.24.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdb8de5c7052079a12a6c740a103ba3f4a09a7368f8282832d7c67fa4ca66af5"
 dependencies = [
  "byteorder",
  "bytes",
@@ -2003,8 +2004,9 @@ dependencies = [
 
 [[package]]
 name = "ckb-vm-definitions"
-version = "0.24.15"
-source = "git+ssh://git@github.com/nervosnetwork/ckb-vm-private?branch=release-0.24#8e046fbaa6095f61c3950fd2ec06c2788bd538b4"
+version = "0.24.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8599ad6254580c0452cc79fa2322304da7074a1e0afa7d1bf1335d45690f2288"
 dependencies = [
  "paste",
 ]
