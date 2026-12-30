@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.2](https://github.com/nervosnetwork/ckb/compare/ckb-chain-v1.3.1...ckb-chain-v1.3.2) - 2026-12-28
+
+### Fixed
+
+- *(chain)* update canonical epoch index only after fork becomes main chain (by @Officeyutong)
+
+### Contributors
+
+- @Officeyutong
+
 ## [1.3.1](https://github.com/nervosnetwork/ckb/compare/ckb-chain-v1.3.0...ckb-chain-v1.3.1) - 2026-09-28
 
 ### Changed

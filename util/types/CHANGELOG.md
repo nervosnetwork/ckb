@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0](https://github.com/nervosnetwork/ckb/compare/ckb-types-v1.1.4...ckb-types-v1.2.0) - 2026-12-28
+
+### Added
+
+- *(tx-pool)* bound network and dry-run verification CPU time (by @zhangsoledad)
+
+### Changed
+
+- *(test)* move inline unit tests into dedicated modules (by @chenyukang)
+
+### Fixed
+
+- *(tx-pool)* handle transaction verification panics (by @mohanson)
+- *(types)* prefill colliding non-cellbase ProposalShortIds in CompactBlock::build_from_block (by @eval-exec)
+- harden network, relay, tx-pool, and light-client validation paths (by @zhangsoledad)
+- *(relay)* refetch txs after sender ban or rejected witness variants (by @Officeyutong)
+- close sync, tx-pool, and epoch index gaps (by @zhangsoledad)
+- *(script)* use strict validation mode in tx pool and update ckb-vm to 0.24.16 (by @mohanson)
+- *(types)* harden total difficulty and MMR merge checks (by @eval-exec)
+- *(types)* use checked arithmetic when merging header digests (by @eval-exec)
+
+### Contributors
+
+- @mohanson
+- @eval-exec
+- @chenyukang
+- @zhangsoledad
+- @Officeyutong
+
 ## [1.1.4](https://github.com/nervosnetwork/ckb/compare/ckb-types-v1.1.3...ckb-types-v1.1.4) - 2026-09-28
 
 ### Fixed

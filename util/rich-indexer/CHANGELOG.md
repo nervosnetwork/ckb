@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.5](https://github.com/nervosnetwork/ckb/compare/ckb-rich-indexer-v1.1.4...ckb-rich-indexer-v1.1.5) - 2026-12-28
+
+### Changed
+
+- *(test)* move inline unit tests into dedicated modules (by @chenyukang)
+
+### Contributors
+
+- @chenyukang
+
 ## [1.1.4](https://github.com/nervosnetwork/ckb/compare/ckb-rich-indexer-v1.1.3...ckb-rich-indexer-v1.1.4) - 2026-09-28
 
 ### Fixed
