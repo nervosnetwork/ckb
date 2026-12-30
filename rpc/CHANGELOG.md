@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.2](https://github.com/nervosnetwork/ckb/compare/ckb-rpc-v1.3.1...ckb-rpc-v1.3.2) - 2026-12-30
+
+### Fixed
+
+- *(rpc)* enforce the configured HTTP request body limit (#5464) (by @nkysg)
+
+### Contributors
+
+- @nkysg
+
 ## [1.3.1](https://github.com/nervosnetwork/ckb/compare/ckb-rpc-v1.3.0...ckb-rpc-v1.3.1) - 2026-09-28
 
 ### Fixed

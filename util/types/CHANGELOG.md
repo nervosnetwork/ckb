@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.5](https://github.com/nervosnetwork/ckb/compare/ckb-types-v1.1.4...ckb-types-v1.1.5) - 2026-12-30
+
+### Fixed
+
+- *(tx-pool)* remove the ban exemption for ARGV_TOO_LONG (#5458) (by @mohanson)
+
+### Contributors
+
+- @mohanson
+
 ## [1.1.4](https://github.com/nervosnetwork/ckb/compare/ckb-types-v1.1.3...ckb-types-v1.1.4) - 2026-09-28
 
 ### Fixed

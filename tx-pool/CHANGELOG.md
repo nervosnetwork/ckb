@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.2](https://github.com/nervosnetwork/ckb/compare/ckb-tx-pool-v1.3.1...ckb-tx-pool-v1.3.2) - 2026-12-30
+
+### Changed
+
+- *(tx-pool)* use a DFS stack to traverse transaction dependencies (#5448) (by @nkysg)
+
+### Fixed
+
+- *(tx-pool)* account for ancestor evictions when adding entries (#5442) (by @nkysg)
+- *(tx-pool)* notify block assembler with rechecked status after tip changes (#5477) (by @nkysg)
+- Fix the loop in tx_pool limit_size (#5452) (by @chenyukang)
+- *(tx-pool)* stop forwarding commands when the controller closes (#5447) (by @nkysg)
+
+### Contributors
+
+- @nkysg
+- @chenyukang
+
 ## [1.3.1](https://github.com/nervosnetwork/ckb/compare/ckb-tx-pool-v1.3.0...ckb-tx-pool-v1.3.1) - 2026-09-28
 
 ### Fixed
