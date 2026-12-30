@@ -6,7 +6,9 @@ use crate::{
     bytes::Bytes,
     core::error::OutPointError,
     core::{BlockView, Capacity, DepType, TransactionInfo, TransactionView},
-    packed::{Byte32, CellDep, CellOutput, CellOutputVec, OutPoint, OutPointVec},
+    packed::{
+        Byte32, CellDep, CellOutput, CellOutputVec, OutPoint, OutPointVec, OutPointVecReader,
+    },
     prelude::*,
 };
 use ckb_error::Error;
@@ -14,7 +16,7 @@ use ckb_occupied_capacity::Result as CapacityResult;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Resolved cell dependency.
 #[derive(Debug)]
@@ -471,7 +473,7 @@ where
 ///
 /// Provides cells from transactions within a single block.
 pub struct BlockCellProvider<'a> {
-    output_indices: HashMap<Byte32, usize>,
+    output_indices: HashMap<&'a [u8], usize>,
     block: &'a BlockView,
 }
 
@@ -480,26 +482,35 @@ pub struct BlockCellProvider<'a> {
 impl<'a> BlockCellProvider<'a> {
     /// Creates a new block cell provider from the given block.
     pub fn new(block: &'a BlockView) -> Result<Self, Error> {
-        let output_indices: HashMap<Byte32, usize> = block
-            .transactions()
+        let count = block.transactions_iter().len();
+        let output_indices: HashMap<_, _> = block
+            .tx_hashes()
             .iter()
+            .take(count)
             .enumerate()
-            .map(|(idx, tx)| (tx.hash(), idx))
+            .map(|(index, hash)| (hash.as_slice(), index))
             .collect();
 
-        for (idx, tx) in block.transactions().iter().enumerate() {
-            for dep in tx.cell_deps_iter() {
-                if let Some(output_idx) = output_indices.get(&dep.out_point().tx_hash())
-                    && *output_idx >= idx
+        for (index, tx) in block
+            .data()
+            .as_reader()
+            .transactions()
+            .iter()
+            .take(count)
+            .enumerate()
+        {
+            let raw = tx.raw();
+            let deps = raw.cell_deps();
+            let inputs = raw.inputs();
+            for point in deps
+                .iter()
+                .map(|dep| dep.out_point())
+                .chain(inputs.iter().map(|input| input.previous_output()))
+            {
+                if let Some(producer) = output_indices.get(point.tx_hash().as_slice())
+                    && *producer >= index
                 {
-                    return Err(OutPointError::OutOfOrder(dep.out_point()).into());
-                }
-            }
-            for out_point in tx.input_pts_iter() {
-                if let Some(output_idx) = output_indices.get(&out_point.tx_hash())
-                    && *output_idx >= idx
-                {
-                    return Err(OutPointError::OutOfOrder(out_point).into());
+                    return Err(OutPointError::OutOfOrder(point.to_entity()).into());
                 }
             }
         }
@@ -514,16 +525,11 @@ impl<'a> BlockCellProvider<'a> {
 impl<'a> CellProvider for BlockCellProvider<'a> {
     fn cell(&self, out_point: &OutPoint, _eager_load: bool) -> CellStatus {
         self.output_indices
-            .get(&out_point.tx_hash())
+            .get(out_point.as_reader().tx_hash().as_slice())
             .and_then(|i| {
                 let transaction = self.block.transaction(*i).should_be_ok();
                 let j: usize = out_point.index().into();
-                self.block.output(*i, j).map(|output| {
-                    let data = transaction
-                        .outputs_data()
-                        .get(j)
-                        .expect("must exists")
-                        .raw_data();
+                transaction.output_with_data(j).map(|(output, data)| {
                     let data_hash = CellOutput::calc_data_hash(&data);
                     let header = self.block.header();
                     CellStatus::live_cell(CellMeta {
@@ -642,21 +648,28 @@ pub fn get_related_dep_out_points<F: Fn(&OutPoint) -> Option<Bytes>>(
     )
 }
 
-fn parse_dep_group_data(slice: &[u8]) -> Result<OutPointVec, String> {
+/// Parse the canonical dep-group payload: a valid, nonempty `OutPointVec`.
+/// Resolution and pool missing-dependency discovery share this validity rule.
+pub fn parse_dep_group_data(slice: &[u8]) -> Result<OutPointVec, String> {
     if slice.is_empty() {
-        Err("data is empty".to_owned())
-    } else {
-        match OutPointVec::from_slice(slice) {
-            Ok(v) => {
-                if v.is_empty() {
-                    Err("dep group is empty".to_owned())
-                } else {
-                    Ok(v)
-                }
-            }
-            Err(err) => Err(err.to_string()),
-        }
+        return Err("data is empty".to_owned());
     }
+    let points = OutPointVec::from_slice(slice).map_err(|error| error.to_string())?;
+    if points.is_empty() {
+        return Err("dep group is empty".to_owned());
+    }
+    Ok(points)
+}
+
+fn parse_dep_group_bytes(data: &Bytes) -> Result<OutPointVec, String> {
+    if data.is_empty() {
+        return Err("data is empty".to_owned());
+    }
+    let reader = OutPointVecReader::from_slice(data).map_err(|error| error.to_string())?;
+    if reader.is_empty() {
+        return Err("dep group is empty".to_owned());
+    }
+    Ok(OutPointVec::new_unchecked(data.clone()))
 }
 
 fn resolve_dep_group<F: FnMut(&OutPoint, bool) -> Result<CellMeta, OutPointError>>(
@@ -679,56 +692,238 @@ fn resolve_dep_group<F: FnMut(&OutPoint, bool) -> Result<CellMeta, OutPointError
     Ok((dep_group_cell, resolved_deps))
 }
 
-/// Resolve all cell meta from db base on the transaction.
+fn load_cell<CP: CellProvider>(
+    cell_provider: &CP,
+    out_point: &OutPoint,
+    eager_load: bool,
+) -> Result<CellMeta, OutPointError> {
+    match cell_provider.cell(out_point, eager_load) {
+        CellStatus::Dead => Err(OutPointError::Dead(out_point.clone())),
+        CellStatus::Unknown => Err(OutPointError::Unknown(out_point.clone())),
+        CellStatus::Live(cell_meta) => Ok(cell_meta),
+    }
+}
+
+const SMALL_INPUT_INLINE_LIMIT: usize = 8;
+
+struct CachedDepGroup {
+    cell: CellMeta,
+    members: OutPointVec,
+}
+
+/// Code cells and group members need only metadata. A group caches its eager
+/// cell metadata alongside its validated `OutPointVec` (reusing the cell's
+/// `Bytes` backing without copying) so repeated transactions in a block do not
+/// re-validate the same `DepGroup` payload.
+#[derive(Default)]
+struct DependencyCache {
+    cells: HashMap<OutPoint, CellMeta>,
+    groups: HashMap<OutPoint, CachedDepGroup>,
+}
+
+/// Resolve a block in order against one stable view of the parent state.
+///
+/// The block overlay checks dependency order before any cell is read. Only
+/// dependencies are cached across transactions. Prior spends take precedence
+/// over every lookup. No lookup survives the block or crosses a fork.
+pub fn resolve_block_transactions<CP: CellProvider, HC: HeaderChecker>(
+    block: &BlockView,
+    parent: &CP,
+    header_checker: &HC,
+) -> Result<Vec<Arc<ResolvedTransaction>>, Error> {
+    let outputs = BlockCellProvider::new(block)?;
+    let provider = OverlayCellProvider::new(&outputs, parent);
+    let transactions = block.transactions_iter();
+    let mut seen_inputs = HashSet::with_capacity(transactions.len());
+    let mut input_indices = HashMap::new();
+    let mut deps = DependencyCache::default();
+    let mut resolved = Vec::with_capacity(transactions.len());
+    for tx in transactions {
+        // Bound reuse between transactions by the per-transaction dependency limit.
+        // Drop container entries first so a legal MAX_DEP_EXPANSION_LIMIT-member
+        // DepGroup keeps its hot member cache intact; replace maps to release
+        // backing capacity under high-cardinality churn. Never clear mid-tx.
+        if deps.cells.len() + deps.groups.len() > MAX_DEP_EXPANSION_LIMIT {
+            deps.groups = HashMap::new();
+            if deps.cells.len() > MAX_DEP_EXPANSION_LIMIT {
+                deps.cells = HashMap::new();
+            }
+        }
+        let tx = resolve_with_cache(
+            tx,
+            &mut seen_inputs,
+            &provider,
+            header_checker,
+            &mut input_indices,
+            &mut deps,
+        )?;
+        resolved.push(Arc::new(tx));
+    }
+    Ok(resolved)
+}
+
+/// Resolve a single transaction, recording its inputs only on success.
 pub fn resolve_transaction<CP: CellProvider, HC: HeaderChecker, S: BuildHasher>(
     transaction: TransactionView,
     seen_inputs: &mut HashSet<OutPoint, S>,
     cell_provider: &CP,
     header_checker: &HC,
 ) -> Result<ResolvedTransaction, OutPointError> {
+    let mut input_indices = HashMap::new();
+    resolve_with_cache(
+        transaction,
+        seen_inputs,
+        cell_provider,
+        header_checker,
+        &mut input_indices,
+        &mut DependencyCache::default(),
+    )
+}
+
+fn resolve_with_cache<CP: CellProvider, HC: HeaderChecker, S: BuildHasher>(
+    transaction: TransactionView,
+    seen_inputs: &mut HashSet<OutPoint, S>,
+    cell_provider: &CP,
+    header_checker: &HC,
+    input_indices: &mut HashMap<OutPoint, usize>,
+    deps: &mut DependencyCache,
+) -> Result<ResolvedTransaction, OutPointError> {
+    let input_count = transaction.inputs().len();
     let (mut resolved_inputs, mut resolved_cell_deps, mut resolved_dep_groups) = (
-        Vec::with_capacity(transaction.inputs().len()),
+        Vec::with_capacity(input_count),
         Vec::with_capacity(transaction.cell_deps().len()),
         Vec::new(),
     );
-    let mut current_inputs = HashSet::new();
+    // Inputs are spent on success. Reuse a previous dependency if available,
+    // but keep new input reads local to this transaction. Small transactions
+    // track current inputs on the stack to avoid per-transaction HashMap
+    // allocation; large fan-in transactions fall back to the reusable map.
+    input_indices.clear();
+    let is_cellbase = transaction.is_cellbase();
+    let use_input_map = !is_cellbase && input_count > SMALL_INPUT_INLINE_LIMIT;
+    let mut inline_inputs: [Option<OutPoint>; SMALL_INPUT_INLINE_LIMIT] = Default::default();
+    let mut inline_len = 0usize;
 
-    let mut resolved_cells: HashMap<(OutPoint, bool), CellMeta> = HashMap::new();
-    let mut resolve_cell =
-        |out_point: &OutPoint, eager_load: bool| -> Result<CellMeta, OutPointError> {
-            if seen_inputs.contains(out_point) {
-                return Err(OutPointError::Dead(out_point.clone()));
+    if !is_cellbase {
+        for point in transaction.input_pts_iter() {
+            if seen_inputs.contains(&point) {
+                return Err(OutPointError::Dead(point));
             }
-
-            match resolved_cells.entry((out_point.clone(), eager_load)) {
-                Entry::Occupied(entry) => Ok(entry.get().clone()),
-                Entry::Vacant(entry) => {
-                    let cell_status = cell_provider.cell(out_point, eager_load);
-                    match cell_status {
-                        CellStatus::Dead => Err(OutPointError::Dead(out_point.clone())),
-                        CellStatus::Unknown => Err(OutPointError::Unknown(out_point.clone())),
-                        CellStatus::Live(cell_meta) => {
-                            entry.insert(cell_meta.clone());
-                            Ok(cell_meta)
-                        }
+            if use_input_map {
+                match input_indices.entry(point) {
+                    Entry::Occupied(entry) => {
+                        return Err(OutPointError::Dead(entry.key().clone()));
+                    }
+                    Entry::Vacant(entry) => {
+                        let input = match deps.cells.remove(entry.key()) {
+                            Some(cell) => cell,
+                            None => load_cell(cell_provider, entry.key(), false)?,
+                        };
+                        entry.insert(resolved_inputs.len());
+                        resolved_inputs.push(input);
                     }
                 }
+            } else {
+                if inline_inputs[..inline_len]
+                    .iter()
+                    .any(|seen| seen.as_ref() == Some(&point))
+                {
+                    return Err(OutPointError::Dead(point));
+                }
+                let input = match deps.cells.remove(&point) {
+                    Some(cell) => cell,
+                    None => load_cell(cell_provider, &point, false)?,
+                };
+                inline_inputs[inline_len] = Some(point);
+                inline_len += 1;
+                resolved_inputs.push(input);
             }
-        };
-
-    // skip resolve input of cellbase
-    if !transaction.is_cellbase() {
-        for out_point in transaction.input_pts_iter() {
-            if !current_inputs.insert(out_point.to_owned()) {
-                return Err(OutPointError::Dead(out_point));
-            }
-            resolved_inputs.push(resolve_cell(&out_point, false)?);
         }
     }
 
+    let lookup_current_input = |point: &OutPoint| -> Option<&CellMeta> {
+        if use_input_map {
+            input_indices.get(point).map(|&idx| &resolved_inputs[idx])
+        } else {
+            inline_inputs[..inline_len]
+                .iter()
+                .position(|seen| seen.as_ref() == Some(point))
+                .map(|idx| &resolved_inputs[idx])
+        }
+    };
+
+    let resolve_cell = |point: &OutPoint,
+                        deps_cells: &mut HashMap<OutPoint, CellMeta>|
+     -> Result<CellMeta, OutPointError> {
+        if seen_inputs.contains(point) {
+            return Err(OutPointError::Dead(point.clone()));
+        }
+        if let Some(cell) = deps_cells.get(point) {
+            return Ok(cell.clone());
+        }
+        // A dependency can also be an input of this transaction. An input's
+        // metadata cannot satisfy a dependency group read.
+        if let Some(input) = lookup_current_input(point) {
+            return Ok(input.clone());
+        }
+        let cell = load_cell(cell_provider, point, false)?;
+        deps_cells.insert(point.clone(), cell.clone());
+        Ok(cell)
+    };
+
+    let mut resolve_dep = |cell_dep: &CellDep,
+                           remaining_dep_slots: &mut usize,
+                           resolved_cell_deps: &mut Vec<CellMeta>,
+                           resolved_dep_groups: &mut Vec<CellMeta>|
+     -> Result<(), OutPointError> {
+        if cell_dep.dep_type() == DepType::DepGroup.into() {
+            let outpoint = cell_dep.out_point();
+            if seen_inputs.contains(&outpoint) {
+                return Err(OutPointError::Dead(outpoint));
+            }
+            if let Some(group) = deps.groups.get(&outpoint) {
+                *remaining_dep_slots = remaining_dep_slots
+                    .checked_sub(group.members.len())
+                    .ok_or(OutPointError::OverMaxDepExpansionLimit)?;
+                for sub_out_point in group.members.clone().into_iter() {
+                    resolved_cell_deps.push(resolve_cell(&sub_out_point, &mut deps.cells)?);
+                }
+                resolved_dep_groups.push(group.cell.clone());
+            } else {
+                let dep_group = load_cell(cell_provider, &outpoint, true)?;
+                let data = dep_group
+                    .mem_cell_data
+                    .as_ref()
+                    .expect("Load cell meta must with data");
+                let members = parse_dep_group_bytes(data)
+                    .map_err(|_| OutPointError::InvalidDepGroup(outpoint.clone()))?;
+                *remaining_dep_slots = remaining_dep_slots
+                    .checked_sub(members.len())
+                    .ok_or(OutPointError::OverMaxDepExpansionLimit)?;
+                for sub_out_point in members.clone().into_iter() {
+                    resolved_cell_deps.push(resolve_cell(&sub_out_point, &mut deps.cells)?);
+                }
+                deps.groups.insert(
+                    outpoint,
+                    CachedDepGroup {
+                        cell: dep_group.clone(),
+                        members,
+                    },
+                );
+                resolved_dep_groups.push(dep_group);
+            }
+        } else {
+            *remaining_dep_slots = remaining_dep_slots
+                .checked_sub(1)
+                .ok_or(OutPointError::OverMaxDepExpansionLimit)?;
+            resolved_cell_deps.push(resolve_cell(&cell_dep.out_point(), &mut deps.cells)?);
+        }
+        Ok(())
+    };
+
     resolve_transaction_deps_with_system_cell_cache(
         &transaction,
-        &mut resolve_cell,
+        &mut resolve_dep,
         &mut resolved_cell_deps,
         &mut resolved_dep_groups,
     )?;
@@ -737,7 +932,24 @@ pub fn resolve_transaction<CP: CellProvider, HC: HeaderChecker, S: BuildHasher>(
         header_checker.check_valid(&block_hash)?;
     }
 
-    seen_inputs.extend(current_inputs);
+    // A spent group may still be needed for expansion in this transaction.
+    if use_input_map {
+        for (point, _) in input_indices.drain() {
+            if !deps.groups.is_empty() {
+                deps.groups.remove(&point);
+            }
+            seen_inputs.insert(point);
+        }
+    } else {
+        for slot in &mut inline_inputs[..inline_len] {
+            if let Some(point) = slot.take() {
+                if !deps.groups.is_empty() {
+                    deps.groups.remove(&point);
+                }
+                seen_inputs.insert(point);
+            }
+        }
+    }
     Ok(ResolvedTransaction {
         transaction,
         resolved_inputs,
@@ -747,10 +959,15 @@ pub fn resolve_transaction<CP: CellProvider, HC: HeaderChecker, S: BuildHasher>(
 }
 
 fn resolve_transaction_deps_with_system_cell_cache<
-    F: FnMut(&OutPoint, bool) -> Result<CellMeta, OutPointError>,
+    F: FnMut(
+        &CellDep,
+        &mut usize,
+        &mut Vec<CellMeta>,
+        &mut Vec<CellMeta>,
+    ) -> Result<(), OutPointError>,
 >(
     transaction: &TransactionView,
-    cell_resolver: &mut F,
+    dep_resolver: &mut F,
     resolved_cell_deps: &mut Vec<CellMeta>,
     resolved_dep_groups: &mut Vec<CellMeta>,
 ) -> Result<(), OutPointError> {
@@ -779,78 +996,25 @@ fn resolve_transaction_deps_with_system_cell_cache<
                     }
                 }
             } else {
-                resolve_transaction_dep(
+                dep_resolver(
                     &cell_dep,
-                    cell_resolver,
+                    &mut remaining_dep_slots,
                     resolved_cell_deps,
                     resolved_dep_groups,
-                    false, // don't eager_load data
-                    &mut remaining_dep_slots,
                 )?;
             }
         }
     } else {
         for cell_dep in transaction.cell_deps_iter() {
-            resolve_transaction_dep(
+            dep_resolver(
                 &cell_dep,
-                cell_resolver,
+                &mut remaining_dep_slots,
                 resolved_cell_deps,
                 resolved_dep_groups,
-                false, // don't eager_load data
-                &mut remaining_dep_slots,
             )?;
         }
     }
     Ok(())
-}
-
-fn resolve_transaction_dep<F: FnMut(&OutPoint, bool) -> Result<CellMeta, OutPointError>>(
-    cell_dep: &CellDep,
-    cell_resolver: &mut F,
-    resolved_cell_deps: &mut Vec<CellMeta>,
-    resolved_dep_groups: &mut Vec<CellMeta>,
-    eager_load: bool,
-    remaining_dep_slots: &mut usize,
-) -> Result<(), OutPointError> {
-    if cell_dep.dep_type() == DepType::DepGroup.into() {
-        let outpoint = cell_dep.out_point();
-        let dep_group = cell_resolver(&outpoint, true)?;
-        let data = dep_group
-            .mem_cell_data
-            .as_ref()
-            .expect("Load cell meta must with data");
-        let sub_out_points =
-            parse_dep_group_data(data).map_err(|_| OutPointError::InvalidDepGroup(outpoint))?;
-
-        *remaining_dep_slots = remaining_dep_slots
-            .checked_sub(sub_out_points.len())
-            .ok_or(OutPointError::OverMaxDepExpansionLimit)?;
-
-        for sub_out_point in sub_out_points.into_iter() {
-            resolved_cell_deps.push(cell_resolver(&sub_out_point, eager_load)?);
-        }
-        resolved_dep_groups.push(dep_group);
-    } else {
-        *remaining_dep_slots = remaining_dep_slots
-            .checked_sub(1)
-            .ok_or(OutPointError::OverMaxDepExpansionLimit)?;
-
-        resolved_cell_deps.push(cell_resolver(&cell_dep.out_point(), eager_load)?);
-    }
-    Ok(())
-}
-
-fn build_cell_meta_from_out_point<CP: CellProvider>(
-    cell_provider: &CP,
-    out_point: &OutPoint,
-) -> Result<CellMeta, OutPointError> {
-    // eager_load data for build cache
-    let cell_status = cell_provider.cell(out_point, true);
-    match cell_status {
-        CellStatus::Dead => Err(OutPointError::Dead(out_point.clone())),
-        CellStatus::Unknown => Err(OutPointError::Unknown(out_point.clone())),
-        CellStatus::Live(cell_meta) => Ok(cell_meta),
-    }
 }
 
 /// Sets up the system cell cache from the genesis block.
@@ -886,25 +1050,19 @@ pub fn setup_system_cell_cache<CP: CellProvider>(
         .build();
 
     let mut cell_deps = HashMap::new();
-    let secp_code_dep_cell =
-        build_cell_meta_from_out_point(cell_provider, &secp_code_dep.out_point())
-            .expect("resolve secp_code_dep_cell");
+    let secp_code_dep_cell = load_cell(cell_provider, &secp_code_dep.out_point(), true)
+        .expect("resolve secp_code_dep_cell");
     cell_deps.insert(secp_code_dep, ResolvedDep::Cell(secp_code_dep_cell));
 
-    let dao_dep_cell = build_cell_meta_from_out_point(cell_provider, &dao_dep.out_point())
-        .expect("resolve dao_dep_cell");
+    let dao_dep_cell =
+        load_cell(cell_provider, &dao_dep.out_point(), true).expect("resolve dao_dep_cell");
     cell_deps.insert(dao_dep, ResolvedDep::Cell(dao_dep_cell));
 
-    let secp_data_dep_cell =
-        build_cell_meta_from_out_point(cell_provider, &secp_data_dep.out_point())
-            .expect("resolve secp_data_dep_cell");
+    let secp_data_dep_cell = load_cell(cell_provider, &secp_data_dep.out_point(), true)
+        .expect("resolve secp_data_dep_cell");
     cell_deps.insert(secp_data_dep, ResolvedDep::Cell(secp_data_dep_cell));
 
-    // eager_load data for build cache
-    let resolve_cell =
-        |out_point: &OutPoint, _eager_load: bool| -> Result<CellMeta, OutPointError> {
-            build_cell_meta_from_out_point(cell_provider, out_point)
-        };
+    let resolve_cell = |out_point: &OutPoint, _| load_cell(cell_provider, out_point, true);
 
     let (secp_dep_group, secp_group_cells) =
         resolve_dep_group(&secp_group_dep.out_point(), resolve_cell, true)

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add allocation-free `OutPoint::to_cell_key_bytes` and
+  `OutPointReader::to_cell_key_bytes`.
+
 ## [1.1.2](https://github.com/nervosnetwork/ckb/compare/ckb-gen-types-v1.1.1...ckb-gen-types-v1.1.2) - 2026-09-28
 
 ### Changed

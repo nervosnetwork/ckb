@@ -55,14 +55,14 @@ impl StoreWriteBatch {
         >,
     ) -> Result<(), Error> {
         for (out_point, cell, cell_data) in cells {
-            let key = out_point.to_cell_key();
+            let key = out_point.to_cell_key_bytes();
             self.put(COLUMN_CELL, &key, cell.as_slice())?;
             if let Some(data) = cell_data {
                 self.put(COLUMN_CELL_DATA, &key, data.as_slice())?;
                 self.put(
                     COLUMN_CELL_DATA_HASH,
                     &key,
-                    data.output_data_hash().as_slice(),
+                    data.as_reader().output_data_hash().as_slice(),
                 )?;
             } else {
                 self.put(COLUMN_CELL_DATA, &key, &[])?;
@@ -78,7 +78,7 @@ impl StoreWriteBatch {
         out_points: impl Iterator<Item = packed::OutPoint>,
     ) -> Result<(), Error> {
         for out_point in out_points {
-            let key = out_point.to_cell_key();
+            let key = out_point.to_cell_key_bytes();
             self.delete(COLUMN_CELL, &key)?;
             self.delete(COLUMN_CELL_DATA, &key)?;
             self.delete(COLUMN_CELL_DATA_HASH, &key)?;
