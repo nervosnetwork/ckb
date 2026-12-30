@@ -105,6 +105,20 @@ macro_rules! add_tests {
                 let expected = FromStrError::InvalidCharacter { chr: b'x', idx: 0 };
                 let actual = $type::from_str(&has_invalid_char_str).unwrap_err();
                 assert_eq!(expected, actual);
+
+                let tail_invalid = format!("{:0>width$}z", 0, width = $bytes_size * 2 - 1);
+                let expected = FromStrError::InvalidCharacter {
+                    chr: b'z',
+                    idx: $bytes_size * 2 - 1,
+                };
+                assert_eq!(expected, $type::from_str(&tail_invalid).unwrap_err());
+
+                let upper_hex = "aB".repeat($bytes_size);
+                let lower_hex = "ab".repeat($bytes_size);
+                assert_eq!(
+                    $type::from_str(&upper_hex).unwrap(),
+                    $type::from_str(&lower_hex).unwrap()
+                );
             }
             {
                 let from_empty = $type::from_trimmed_str("0").unwrap();
@@ -125,6 +139,19 @@ macro_rules! add_tests {
                 let expected = FromStrError::InvalidCharacter { chr: b'_', idx: 8 };
                 let actual = $type::from_trimmed_str("12345678_90abcdef").unwrap_err();
                 assert_eq!(expected, actual);
+
+                let expected = FromStrError::InvalidCharacter { chr: b'z', idx: 0 };
+                assert_eq!(expected, $type::from_trimmed_str("z").unwrap_err());
+                assert_eq!(expected, $type::from_trimmed_str("z12").unwrap_err());
+                assert_eq!(expected, $type::from_trimmed_str("z1").unwrap_err());
+
+                let expected = FromStrError::InvalidCharacter { chr: b'z', idx: 2 };
+                assert_eq!(expected, $type::from_trimmed_str("1az").unwrap_err());
+
+                assert_eq!(
+                    $type::from_trimmed_str("1aB").unwrap(),
+                    $type::from_trimmed_str("1ab").unwrap()
+                );
             }
             {
                 let only_lowest_bit_is_one_str =

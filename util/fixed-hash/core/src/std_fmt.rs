@@ -17,27 +17,19 @@ macro_rules! impl_std_fmt {
         impl ::std::fmt::LowerHex for $name {
             #[inline]
             fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-                let alternate = f.alternate();
-                if alternate {
-                    write!(f, "0x")?;
+                if f.alternate() {
+                    f.write_str("0x")?;
                 }
-                for x in self.0.iter() {
-                    write!(f, "{:02x}", x)?;
-                }
-                Ok(())
+                let mut dst = [0u8; $bytes_size * 2];
+                let hex = faster_hex::hex_encode(&self.0, &mut dst)
+                    .expect("buffer length matches fixed hash hex length");
+                f.write_str(hex)
             }
         }
         impl ::std::fmt::Display for $name {
             #[inline]
             fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-                let alternate = f.alternate();
-                if alternate {
-                    write!(f, "0x")?;
-                }
-                for x in self.0.iter() {
-                    write!(f, "{:02x}", x)?;
-                }
-                Ok(())
+                ::std::fmt::LowerHex::fmt(self, f)
             }
         }
     };

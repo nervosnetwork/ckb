@@ -30,9 +30,10 @@ use ckb_types::{
     },
     utilities::difficulty_to_compact,
 };
+use ckb_util::Mutex;
 use ckb_verification_traits::Switch;
 use std::collections::HashSet;
-use std::{cell::RefCell, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 pub(crate) fn new_index_transaction(index: usize) -> IndexTransaction {
     let transaction = TransactionBuilder::default()
@@ -297,22 +298,35 @@ pub(crate) fn gen_block(
     block_builder.build()
 }
 
-pub(crate) struct MockProtocolContext {
-    protocol: SupportProtocols,
-    sent_messages: RefCell<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BanRecord {
+    pub(crate) peer: PeerIndex,
+    pub(crate) duration: Duration,
+    pub(crate) reason: String,
 }
 
-// test mock context with single thread
-unsafe impl Send for MockProtocolContext {}
-
-unsafe impl Sync for MockProtocolContext {}
+pub(crate) struct MockProtocolContext {
+    bans: Option<Mutex<Vec<BanRecord>>>,
+    protocol: SupportProtocols,
+    sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+}
 
 impl MockProtocolContext {
     pub(crate) fn new(protocol: SupportProtocols) -> Self {
         Self {
             protocol,
+            bans: None,
             sent_messages: Default::default(),
         }
+    }
+
+    pub(crate) fn with_ban_recording(mut self) -> Self {
+        self.bans = Some(Mutex::new(Vec::new()));
+        self
+    }
+
+    pub(crate) fn take_bans(&self) -> Vec<BanRecord> {
+        std::mem::take(&mut *self.bans.as_ref().expect("ban recording disabled").lock())
     }
 
     pub(crate) fn has_sent(
@@ -322,12 +336,12 @@ impl MockProtocolContext {
         data: P2pBytes,
     ) -> bool {
         self.sent_messages
-            .borrow()
+            .lock()
             .contains(&(protocol_id, peer_index, data))
     }
 
     pub(crate) fn sent_messages_len(&self) -> usize {
-        self.sent_messages.borrow().len()
+        self.sent_messages.lock().len()
     }
 }
 
@@ -374,9 +388,7 @@ impl CKBProtocolContext for MockProtocolContext {
         peer_index: PeerIndex,
         data: P2pBytes,
     ) -> Result<(), Error> {
-        self.sent_messages
-            .borrow_mut()
-            .push((proto_id, peer_index, data));
+        self.sent_messages.lock().push((proto_id, peer_index, data));
         Ok(())
     }
     async fn async_send_message_to(
@@ -415,12 +427,12 @@ impl CKBProtocolContext for MockProtocolContext {
             TargetSession::Multi(peers) => {
                 for peer in peers {
                     self.sent_messages
-                        .borrow_mut()
+                        .lock()
                         .push((proto_id, peer, data.clone()));
                 }
             }
             TargetSession::Single(peer) => {
-                self.sent_messages.borrow_mut().push((proto_id, peer, data));
+                self.sent_messages.lock().push((proto_id, peer, data));
             }
             TargetSession::Filter(_filter) => {}
         }
@@ -464,9 +476,7 @@ impl CKBProtocolContext for MockProtocolContext {
         peer_index: PeerIndex,
         data: P2pBytes,
     ) -> Result<(), Error> {
-        self.sent_messages
-            .borrow_mut()
-            .push((proto_id, peer_index, data));
+        self.sent_messages.lock().push((proto_id, peer_index, data));
         Ok(())
     }
     fn send_message_to(&self, peer_index: PeerIndex, data: P2pBytes) -> Result<(), Error> {
@@ -495,8 +505,16 @@ impl CKBProtocolContext for MockProtocolContext {
     fn report_peer(&self, _peer_index: PeerIndex, _behaviour: Behaviour) {
         unimplemented!();
     }
-    fn ban_peer(&self, _peer_index: PeerIndex, _duration: Duration, _reason: String) {
-        unimplemented!();
+    fn ban_peer(&self, peer: PeerIndex, duration: Duration, reason: String) {
+        let record = BanRecord {
+            peer,
+            duration,
+            reason,
+        };
+        let Some(bans) = &self.bans else {
+            panic!("unexpected ban: {record:?}");
+        };
+        bans.lock().push(record);
     }
     fn protocol_id(&self) -> ProtocolId {
         self.protocol.protocol_id()

@@ -12,6 +12,7 @@ pub enum Module {
     Experiment,
     Stats,
     IntegrationTest,
+    /// Deprecated. The alert RPC module has been removed and this value is ignored.
     Alert,
     Subscription,
     Debug,
@@ -36,7 +37,8 @@ pub struct Config {
     /// Only TCP and WS are supported to subscribe events via the Subscription RPC module.
     #[serde(default)]
     pub ws_listen_address: Option<String>,
-    /// Max request body size in bytes.
+    /// Maximum HTTP POST body in bytes on both HTTP and WS listeners.
+    /// Zero accepts only empty bodies. TCP lines and WS frames have separate limits.
     pub max_request_body_size: usize,
     /// Number of RPC worker threads.
     pub threads: Option<usize>,
@@ -99,11 +101,6 @@ impl Config {
     /// Checks whether the IntegrationTest module is enabled.
     pub fn integration_test_enable(&self) -> bool {
         self.modules.contains(&Module::IntegrationTest)
-    }
-
-    /// Checks whether the Alert module is enabled.
-    pub fn alert_enable(&self) -> bool {
-        self.modules.contains(&Module::Alert)
     }
 
     /// Checks whether the Debug module is enabled.

@@ -1,5 +1,5 @@
 use ckb_types::{bytes::Bytes, packed};
-use faster_hex::{hex_decode, hex_encode};
+use faster_hex::hex_decode_vec;
 use schemars::JsonSchema;
 use std::fmt;
 
@@ -98,12 +98,9 @@ impl<'b> serde::de::Visitor<'b> for BytesVisitor {
         }
 
         let bytes = &v.as_bytes()[2..];
-        if bytes.is_empty() {
-            return Ok(JsonBytes::default());
-        }
-        let mut buffer = vec![0; bytes.len() >> 1]; // we checked length
-        hex_decode(bytes, &mut buffer).map_err(|e| E::custom(format_args!("{e:?}")))?;
-        Ok(JsonBytes::from_vec(buffer))
+        hex_decode_vec(bytes)
+            .map(JsonBytes::from_vec)
+            .map_err(|_| E::custom("Invalid character"))
     }
 
     fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
@@ -119,12 +116,7 @@ impl serde::Serialize for JsonBytes {
     where
         S: serde::Serializer,
     {
-        let mut buffer = vec![0u8; self.len() * 2 + 2];
-        buffer[0] = b'0';
-        buffer[1] = b'x';
-        hex_encode(self.as_bytes(), &mut buffer[2..])
-            .map_err(|e| serde::ser::Error::custom(format!("{e}")))?;
-        serializer.serialize_str(unsafe { ::std::str::from_utf8_unchecked(&buffer) })
+        faster_hex::serialize(self.as_bytes(), serializer)
     }
 }
 

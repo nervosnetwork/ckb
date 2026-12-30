@@ -78,14 +78,14 @@ concurrency:
 Workflows trigger on:
 
 - `pull_request`: `opened`, `synchronize`, `reopened`
-- `push`: Ubuntu workflows run on all branches; desktop workflows run on `develop`, `master`, `rc/**`, and `pkg/*`
+- `push`: Most Ubuntu workflows run on all branches except `release-plz-*-tmp-*`. The Ubuntu ARM64 build runs on `develop`, `master`, and `rc/**`; desktop workflows also run on `pkg/*`.
 - `merge_group`: For merge queue
 - `workflow_dispatch`: For manual triggering
 
 This means:
 
 - PR events always run
-- Ubuntu push events run on any branch
+- Release-plz temporary branches skip push checks to avoid duplicate results on the same commit. If one is used as a PR branch, its Ubuntu PR jobs run instead. The actual release PR branch still gets its usual push checks.
 - Desktop push events run only on protected branches
 - Manual dispatch always runs
 

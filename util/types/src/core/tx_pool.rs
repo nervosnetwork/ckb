@@ -3,7 +3,7 @@ use crate::{
     H256,
     core::{
         self, BlockNumber, Capacity, Cycle, FeeRate, TransactionView,
-        error::{ARGV_TOO_LONG_TEXT, OutPointError, TransactionError},
+        error::{OutPointError, TransactionError},
     },
     packed::Byte32,
 };
@@ -72,7 +72,7 @@ fn is_malformed_from_verification(error: &Error) -> bool {
             .downcast_ref::<TransactionError>()
             .expect("error kind checked")
             .is_malformed_tx(),
-        ErrorKind::Script => !format!("{}", error).contains(ARGV_TOO_LONG_TEXT),
+        ErrorKind::Script => true,
         ErrorKind::Internal => {
             error
                 .downcast_ref::<InternalError>()

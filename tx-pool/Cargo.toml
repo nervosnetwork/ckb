@@ -1,6 +1,6 @@
 [package]
 name = "ckb-tx-pool"
-version = "1.3.0"
+version = "1.3.1"
 license = "MIT"
 authors = ["Nervos Core Dev <dev@nervos.org>"]
 edition = "2024"
@@ -49,6 +49,8 @@ tokio-util.workspace = true
 ckb-fee-estimator.workspace = true
 
 [dev-dependencies]
+ckb-db-schema.workspace = true
+ckb-proposal-table.workspace = true
 tempfile.workspace = true
 ckb-hash.workspace = true
 ckb-systemtime = { workspace = true, features = ["enable_faketime"] }

@@ -113,7 +113,6 @@ where
     terminated_vms: BTreeMap<VmId, i8>,
     /// Root vm's arguments. Provided for compatibility with surrounding tools. You should not
     /// read it anywhere except when initializing the root vm.
-    /// Note: This field is intentionally not serialized in FullSuspendedState.
     root_vm_args: Vec<Bytes>,
 
     /// MessageBox is expected to be empty before returning from `run`
@@ -295,6 +294,7 @@ where
                     self.ensure_vms_instantiated(&[vm_id_to_run])?;
                     self.instantiated.retain(|id, _| *id == vm_id_to_run);
                     self.suspended.clear();
+                    self.inherited_fd.clear();
                     self.states.clear();
                     self.states.insert(vm_id_to_run, VmState::Terminated);
                 } else {
@@ -324,6 +324,7 @@ where
                     }
                     // Close fds
                     self.fds.retain(|_, vm_id| *vm_id != vm_id_to_run);
+                    self.inherited_fd.remove(&vm_id_to_run);
                     // Clear terminated VM states
                     self.states.remove(&vm_id_to_run);
                     self.instantiated.remove(&vm_id_to_run);
@@ -369,8 +370,6 @@ where
         //
         // * Move `self.process_io` call to the very end of `iterate_outer` method, which is
         // exactly current location
-        // * For now we have to live with the fact that `iteration_cycles` will not always be
-        // zero at iteration boundaries, and also preserve its value in `FullSuspendedState`.
         //
         // One expected change is that +process_io+ is now called once more
         // after the whole scheduler terminates, and not called at the very beginning
@@ -518,6 +517,7 @@ where
                     );
                 }
                 Message::Pipe(vm_id, args) => {
+                    // Note: In practice, the maximum number of pipes is MAX_FDS + 1.
                     if self.fds.len() as u64 >= MAX_FDS {
                         let (_, machine) = self.ensure_get_instantiated(&vm_id)?;
                         machine

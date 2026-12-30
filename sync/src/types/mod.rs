@@ -101,7 +101,8 @@ impl ChainSyncState {
     fn tip_synced(&mut self) {
         let now = unix_time_as_millis();
         let avg_interval = (MAX_BLOCK_INTERVAL + MIN_BLOCK_INTERVAL) / 2;
-        self.headers_sync_state = HeadersSyncState::TipSynced(now + avg_interval * 1000);
+        self.headers_sync_state =
+            HeadersSyncState::TipSynced(now.saturating_add(avg_interval.saturating_mul(1000)));
     }
 
     fn started(&self) -> bool {
@@ -301,7 +302,7 @@ impl PeerState {
 
     fn suspend_sync(&mut self, suspend_time: u64) {
         let now = unix_time_as_millis();
-        self.chain_sync.suspend(now + suspend_time);
+        self.chain_sync.suspend(now.saturating_add(suspend_time));
         self.headers_sync_controller = None;
     }
 
@@ -362,7 +363,7 @@ impl<T: Eq + Hash + Clone> TtlFilter<T> {
             .inner
             .iter()
             .filter_map(|(key, time)| {
-                if *time + self.ttl < now {
+                if now.saturating_sub(*time) > self.ttl {
                     Some(key)
                 } else {
                     None
@@ -658,12 +659,12 @@ impl InflightBlocks {
         // we don't have to worry about missing points, and we don't need to
         // iterate through all the data each time, just check within tip + 20,
         // with the checkpoint marking possible blocking points, it's enough
-        let end = tip + 20;
+        let end = tip.saturating_add(20);
         for (key, value) in states.iter() {
             if key.number > end {
                 break;
             }
-            if value.timestamp + BLOCK_DOWNLOAD_TIMEOUT < now {
+            if now.saturating_sub(value.timestamp) > BLOCK_DOWNLOAD_TIMEOUT {
                 if let Some(set) = download_schedulers.get_mut(&value.peer) {
                     set.hashes.remove(key);
                     if should_punish && adjustment {
@@ -1261,6 +1262,23 @@ pub struct UnknownTxHashPriority {
 }
 
 impl UnknownTxHashPriority {
+    #[cfg(test)]
+    pub(crate) fn for_test(peer: PeerIndex, request_time: Instant, requested: bool) -> Self {
+        Self {
+            request_time,
+            peers: vec![peer],
+            requested,
+        }
+    }
+
+    pub(crate) fn new(peer_index: PeerIndex, request_time: Instant) -> Self {
+        Self {
+            request_time,
+            peers: vec![peer_index],
+            requested: false,
+        }
+    }
+
     pub fn should_request(&self, now: Instant) -> bool {
         self.next_request_at() < now
     }
@@ -1283,6 +1301,7 @@ impl UnknownTxHashPriority {
                 None
             }
         } else {
+            self.request_time = Instant::now();
             self.requested = true;
             self.peers.first().cloned()
         }
@@ -1365,7 +1384,7 @@ impl SyncState {
         pending.is_empty()
             || pending
                 .get(hash)
-                .map(|(_, _, time)| now > time + 2000)
+                .map(|(_, _, time)| now.saturating_sub(*time) > 2000)
                 .unwrap_or(true)
     }
 
@@ -1458,10 +1477,7 @@ impl SyncState {
         self.tx_filter.lock().remove(hash);
     }
 
-    // maybe someday we can use
-    // where T: Iterator<Item=Byte32>,
-    // for<'a> &'a T: Iterator<Item=&'a Byte32>,
-    pub fn mark_as_known_txs(&self, hashes: impl Iterator<Item = Byte32> + std::clone::Clone) {
+    pub fn mark_as_known_txs(&self, hashes: impl Iterator<Item = Byte32>) {
         let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
         let mut tx_filter = self.tx_filter.lock();
 
@@ -1478,24 +1494,21 @@ impl SyncState {
 
         if !unknown_tx_hashes
             .peek()
-            .map(|(_tx_hash, priority)| priority.should_request(now))
+            .map(|(_, priority)| priority.should_request(now))
             .unwrap_or_default()
         {
             return result;
         }
 
         while let Some((tx_hash, mut priority)) = unknown_tx_hashes.pop() {
-            if priority.should_request(now) {
-                if let Some(peer_index) = priority.next_request_peer() {
-                    result
-                        .entry(peer_index)
-                        .and_modify(|hashes| hashes.push(tx_hash.clone()))
-                        .or_insert_with(|| vec![tx_hash.clone()]);
-                    unknown_tx_hashes.push(tx_hash, priority);
-                }
-            } else {
+            if !priority.should_request(now) {
                 unknown_tx_hashes.push(tx_hash, priority);
                 break;
+            }
+
+            if let Some(peer_index) = priority.next_request_peer() {
+                result.entry(peer_index).or_default().push(tx_hash.clone());
+                unknown_tx_hashes.push(tx_hash, priority);
             }
         }
         result
@@ -1517,11 +1530,7 @@ impl SyncState {
                     }
                 }
                 keyed_priority_queue::Entry::Vacant(entry) => {
-                    entry.set_priority(UnknownTxHashPriority {
-                        request_time: Instant::now(),
-                        peers: vec![peer_index],
-                        requested: false,
-                    })
+                    entry.set_priority(UnknownTxHashPriority::new(peer_index, Instant::now()))
                 }
             }
         }
@@ -1952,29 +1961,19 @@ impl ActiveChain {
         peer: PeerIndex,
         block_number_and_hash: BlockNumberAndHash,
     ) {
-        if let Some(last_time) = self
-            .state()
-            .pending_get_headers
-            .write()
-            .get(&(peer, block_number_and_hash.hash()))
-        {
-            if Instant::now() < *last_time + GET_HEADERS_TIMEOUT {
-                debug!(
-                    "Last get_headers request to peer {} is less than {:?}; Ignore it.",
-                    peer, GET_HEADERS_TIMEOUT,
-                );
-                return;
-            } else {
-                debug!(
-                    "Can not get headers from {} in {:?}, retry",
-                    peer, GET_HEADERS_TIMEOUT,
-                );
-            }
+        let key = (peer, block_number_and_hash.hash());
+        let recorded = {
+            let mut pending_get_headers = self.state().pending_get_headers.write();
+            let now = Instant::now();
+            Self::try_record_pending_getheaders_request(&mut pending_get_headers, key, now)
+        };
+        if !recorded {
+            debug!(
+                "Last get_headers request to peer {} is less than {:?}; Ignore it.",
+                peer, GET_HEADERS_TIMEOUT,
+            );
+            return;
         }
-        self.state()
-            .pending_get_headers
-            .write()
-            .put((peer, block_number_and_hash.hash()), Instant::now());
 
         debug!(
             "send_getheaders_to_peer peer={}, hash={}",
@@ -1991,6 +1990,23 @@ impl ActiveChain {
         self.shared().async_handle().spawn(async move {
             async_send_message(SupportProtocols::Sync.protocol_id(), &nc, peer, &message).await
         });
+    }
+
+    pub(crate) fn try_record_pending_getheaders_request(
+        pending_get_headers: &mut LruCache<(PeerIndex, Byte32), Instant>,
+        key: (PeerIndex, Byte32),
+        now: Instant,
+    ) -> bool {
+        if let Some(last_time) = pending_get_headers.get(&key)
+            && last_time
+                .checked_add(GET_HEADERS_TIMEOUT)
+                .map(|deadline| now < deadline)
+                .unwrap_or(true)
+        {
+            return false;
+        }
+        pending_get_headers.put(key, now);
+        true
     }
 
     pub fn get_block_status(&self, block_hash: &Byte32) -> BlockStatus {

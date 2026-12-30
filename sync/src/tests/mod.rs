@@ -15,11 +15,12 @@ use std::time::Duration;
 mod block_status;
 mod inflight_blocks;
 mod net_time_checker;
+mod protocol_lifecycle;
 mod sync_shared;
 
 mod synchronizer;
 mod types;
-mod util;
+pub(crate) mod util;
 
 const DEFAULT_CHANNEL: usize = 128;
 
