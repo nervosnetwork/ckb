@@ -72,45 +72,67 @@ impl<'a> BlockProposalProcess<'a> {
             .collect();
         let removes = sync_state.remove_inflight_proposals(&proposals);
         let mut asked_txs = Vec::new();
-        let mut rejected_variants = Vec::new();
         for (previously_in, tx) in removes.into_iter().zip(unknown_txs) {
-            if previously_in {
-                let tx_hash = tx.hash();
-                let witness_hash = tx.witness_hash();
-                let fallback_peers = sync_state
-                    .unknown_tx_hashes()
-                    .get_priority(&tx_hash)
-                    .map(|priority| priority.other_peers(self.peer));
-                sync_state.mark_as_known_tx(tx_hash.clone());
-                sync_state
-                    .add_tx_fallback_peers(tx_hash.clone(), fallback_peers.unwrap_or_default());
-                if sync_state.is_rejected_tx_variant(&tx_hash, &witness_hash) {
-                    rejected_variants.push((tx_hash, witness_hash));
-                } else {
-                    asked_txs.push(tx);
-                }
+            if !previously_in {
+                continue;
             }
-        }
-
-        for (tx_hash, witness_hash) in rejected_variants {
-            sync_state.reject_tx_variant(tx_hash, witness_hash, self.peer);
+            let hash = tx.hash();
+            let witness_hash = tx.witness_hash();
+            if sync_state.is_rejected_tx_variant(&hash, &witness_hash) {
+                let peers = sync_state
+                    .unknown_tx_hashes()
+                    .get_priority(&hash)
+                    .map(|priority| priority.other_peers(self.peer))
+                    .unwrap_or_default();
+                sync_state.mark_as_known_tx(hash.clone());
+                sync_state.add_tx_fallback_peers(hash.clone(), peers);
+                sync_state.reject_tx_variant(hash, witness_hash, self.peer);
+            } else {
+                asked_txs.push(tx);
+            }
         }
 
         if asked_txs.is_empty() {
             return Status::ignored();
         }
 
-        let asked_hashes: Vec<_> = asked_txs.iter().map(|tx| tx.hash()).collect();
         let tx_pool = self.relayer.shared.shared().tx_pool_controller();
-        if let Err(err) = tx_pool.notify_remote_txs_async(asked_txs, self.peer).await {
-            for tx_hash in &asked_hashes {
-                sync_state.refetch_tx(tx_hash);
+        // Serialize non-blocking admission and the known update with relay and pool rejections.
+        let mut pending = sync_state.unknown_tx_hashes();
+        let mut known = sync_state.tx_filter();
+        asked_txs.retain(|tx| !known.contains(&tx.hash()));
+        if asked_txs.is_empty() {
+            return Status::ignored();
+        }
+        let hashes: Vec<_> = asked_txs.iter().map(core::TransactionView::hash).collect();
+        // Verification may complete as soon as the pool receives the message.
+        for hash in &hashes {
+            let peers = pending
+                .get_priority(hash)
+                .map(|priority| priority.other_peers(self.peer))
+                .unwrap_or_default();
+            sync_state.add_tx_fallback_peers(hash.clone(), peers);
+        }
+        match tx_pool.try_notify_remote_txs(asked_txs, self.peer) {
+            Ok(()) => {
+                for hash in hashes {
+                    pending.remove(&hash);
+                    known.insert(hash);
+                }
             }
-            warn_target!(
-                crate::LOG_TARGET_RELAY,
-                "BlockProposal notify_txs error: {:?}",
-                err,
-            );
+            Err(err) => {
+                // Keep the original announcers available for a fresh request.
+                for hash in hashes {
+                    sync_state.remove_tx_fallback_peers(&hash);
+                }
+                drop(known);
+                drop(pending);
+                warn_target!(
+                    crate::LOG_TARGET_RELAY,
+                    "BlockProposal notify_txs error: {:?}",
+                    err,
+                );
+            }
         }
         Status::ok()
     }

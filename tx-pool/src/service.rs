@@ -323,13 +323,16 @@ impl TxPoolController {
         txs: Vec<TransactionView>,
         peer: PeerIndex,
     ) -> Result<(), AnyError> {
-        let notify = Notify::new((txs, Some(peer)));
-        self.sender
-            .try_send(Message::NotifyTxs(notify))
-            .map_err(|e| {
-                let (_m, e) = handle_try_send_error(e);
-                e.into()
-            })
+        self.try_notify_remote_txs(txs, peer)
+    }
+
+    /// Enqueue transactions with their source peer without waiting for channel capacity.
+    pub fn try_notify_remote_txs(
+        &self,
+        txs: Vec<TransactionView>,
+        peer: PeerIndex,
+    ) -> Result<(), AnyError> {
+        send_notify!(self, NotifyTxs, (txs, Some(peer)))
     }
 
     /// Return tx-pool information

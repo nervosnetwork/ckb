@@ -76,9 +76,9 @@ impl<'a> TransactionsProcess<'a> {
         let mut fallback_peers = Vec::new();
         let matched: Vec<_> = {
             // ignore the tx if it's already known or it has never been requested before
+            let unknown_tx_hashes = shared_state.unknown_tx_hashes();
             let mut tx_filter = shared_state.tx_filter();
             tx_filter.remove_expired();
-            let unknown_tx_hashes = shared_state.unknown_tx_hashes();
 
             unique
                 .into_iter()
