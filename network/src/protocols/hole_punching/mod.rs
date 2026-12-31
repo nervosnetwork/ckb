@@ -25,9 +25,21 @@ pub(crate) const HOLE_PUNCHING_INTERVAL: u64 = 2 * 60 * 1000; // 2 minutes
 const CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const CHECK_TOKEN: u64 = 0;
 const ADDRS_COUNT_LIMIT: usize = 24;
+const MAX_CONCURRENT_NAT_TRAVERSALS: usize = 16;
+const MAX_TRAVERSAL_TARGETS: usize = 4;
 const TIMEOUT: u64 = 5 * 60 * 1000; // 5 minutes
 const FORWARD_RATE_LIMIT_INTERVAL: u64 = 1000;
 pub(super) const MAX_FORWARD_RATE_LIMITER_KEYS: usize = 4096;
+// The `pending_delivered` map is keyed by the message-controlled `from` peer id, so without a
+// global cap a connected peer could rotate `from` ids (each carrying up to `ADDRS_COUNT_LIMIT`
+// addresses) to grow it without bound during the retention window. Bound both the entry count
+// and the retained address bytes.
+const MAX_PENDING_DELIVERED_ENTRIES: usize = 1024;
+const MAX_PENDING_DELIVERED_BYTES: usize = 8 * 1024 * 1024; // 8 MB
+// A single relay peer can only take a share of the entries and of the retained bytes, so it
+// cannot keep requests relayed by other peers out of the store.
+const MAX_PENDING_DELIVERED_ENTRIES_PER_RELAY: usize = MAX_PENDING_DELIVERED_ENTRIES / 16;
+const MAX_PENDING_DELIVERED_BYTES_PER_RELAY: usize = MAX_PENDING_DELIVERED_BYTES / 16;
 
 fn elapsed_millis(now: u64, timestamp: u64) -> u64 {
     now.saturating_sub(timestamp)
@@ -78,10 +90,148 @@ impl ForwardRateLimiter {
     fn shrink_to_fit(&mut self) {
         self.keys.shrink_to_fit();
     }
+}
 
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.keys.len()
+/// Bounded store of pending NAT-traversal delivery state.
+///
+/// Entries are keyed by the message-controlled `from` peer id, so without a
+/// global cap a connected peer could rotate `from` ids to grow the map without
+/// limit. Both the entry count and the retained address bytes are bounded, and
+/// each entry is charged to the authenticated peer id of the relay that
+/// delivered the request, which can only hold `max_entries_per_relay` entries
+/// and `max_bytes_per_relay` bytes.
+///
+/// The share is tied to the peer id rather than to the session, so a relay
+/// that reconnects keeps its old share instead of getting a fresh one, and
+/// the entries stay until they expire. They are still needed after a
+/// reconnect: `ConnectionSync` is forwarded by peer id, so it can reach this
+/// node through the new session of the same relay.
+struct PendingDelivered {
+    entries: HashMap<PeerId, (PendingDeliveredInfo, PeerId)>,
+    relay_usage: HashMap<PeerId, RelayUsage>,
+    retained_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    max_entries_per_relay: usize,
+    max_bytes_per_relay: usize,
+}
+
+#[derive(Default, Clone, Copy)]
+struct RelayUsage {
+    entries: usize,
+    bytes: usize,
+}
+
+impl PendingDelivered {
+    fn new(
+        max_entries: usize,
+        max_bytes: usize,
+        max_entries_per_relay: usize,
+        max_bytes_per_relay: usize,
+    ) -> Self {
+        Self {
+            entries: HashMap::new(),
+            relay_usage: HashMap::new(),
+            retained_bytes: 0,
+            max_entries,
+            max_bytes,
+            max_entries_per_relay,
+            max_bytes_per_relay,
+        }
+    }
+
+    fn addrs_bytes(addrs: &[Multiaddr]) -> usize {
+        addrs.iter().map(|addr| addr.as_ref().len()).sum()
+    }
+
+    fn get(&self, key: &PeerId) -> Option<&PendingDeliveredInfo> {
+        self.entries.get(key).map(|(info, _)| info)
+    }
+
+    fn relay_usage(&self, relay: &PeerId) -> RelayUsage {
+        self.relay_usage.get(relay).copied().unwrap_or_default()
+    }
+
+    fn charge_relay(&mut self, relay: PeerId, bytes: usize) {
+        let usage = self.relay_usage.entry(relay).or_default();
+        usage.entries += 1;
+        usage.bytes += bytes;
+    }
+
+    fn release_relay(&mut self, relay: &PeerId, bytes: usize) {
+        if let Some(usage) = self.relay_usage.get_mut(relay) {
+            usage.entries = usage.entries.saturating_sub(1);
+            usage.bytes = usage.bytes.saturating_sub(bytes);
+            if usage.entries == 0 {
+                self.relay_usage.remove(relay);
+            }
+        }
+    }
+
+    /// Insert a delivery entry for a request delivered by the authenticated
+    /// peer `relay`, enforcing the global entry-count, retained-byte and
+    /// per-relay caps. Returns `false` without changing anything when a cap
+    /// would otherwise be exceeded.
+    fn insert(&mut self, key: PeerId, relay: PeerId, addrs: Vec<Multiaddr>, now: u64) -> bool {
+        let new_bytes = Self::addrs_bytes(&addrs);
+        let old = self
+            .entries
+            .get(&key)
+            .map(|((addrs, _), old_relay)| (Self::addrs_bytes(addrs), old_relay.clone()));
+        let old_bytes = old.as_ref().map(|(bytes, _)| *bytes).unwrap_or(0);
+        let old_relay = old.map(|(_, relay)| relay);
+
+        if old_relay.is_none() && self.entries.len() >= self.max_entries {
+            return false;
+        }
+        // What the relay would hold after the insert, not counting the entry
+        // being replaced when it is already charged to this relay.
+        let mut usage = self.relay_usage(&relay);
+        if old_relay.as_ref() == Some(&relay) {
+            usage.bytes = usage.bytes.saturating_sub(old_bytes);
+        } else {
+            usage.entries += 1;
+        }
+        if usage.entries > self.max_entries_per_relay
+            || usage.bytes.saturating_add(new_bytes) > self.max_bytes_per_relay
+        {
+            return false;
+        }
+        if self.retained_bytes.saturating_sub(old_bytes) + new_bytes > self.max_bytes {
+            return false;
+        }
+
+        self.retained_bytes = self.retained_bytes.saturating_sub(old_bytes) + new_bytes;
+        if let Some(old_relay) = old_relay {
+            self.release_relay(&old_relay, old_bytes);
+        }
+        self.charge_relay(relay.clone(), new_bytes);
+        self.entries.insert(key, ((addrs, now), relay));
+        true
+    }
+
+    fn remove(&mut self, key: &PeerId) {
+        if let Some(((addrs, _), relay)) = self.entries.remove(key) {
+            let bytes = Self::addrs_bytes(&addrs);
+            self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
+            self.release_relay(&relay, bytes);
+        }
+    }
+
+    /// Drop entries older than `timeout`, keeping the byte and relay counters in sync.
+    fn retain_fresh(&mut self, now: u64, timeout: u64) {
+        let mut removed = Vec::new();
+        self.entries.retain(|_, ((addrs, timestamp), relay)| {
+            let expired = elapsed_millis(now, *timestamp) >= timeout;
+            if expired {
+                removed.push((relay.clone(), Self::addrs_bytes(addrs)));
+            }
+            !expired
+        });
+        for (relay, bytes) in removed {
+            self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
+            self.release_relay(&relay, bytes);
+        }
     }
 }
 
@@ -89,12 +239,15 @@ impl ForwardRateLimiter {
 pub(crate) struct HolePunching {
     network_state: Arc<NetworkState>,
     bind_addr: Option<SocketAddr>,
+    // Only use globally reachable addresses as NAT traversal targets
+    global_ip_only: bool,
     // Request timestamp recorded
     inflight_requests: HashMap<PeerId, u64>,
     // Delivered timestamp recorded
-    pending_delivered: HashMap<PeerId, PendingDeliveredInfo>,
+    pending_delivered: PendingDelivered,
     rate_limiter: RateLimiter<(PeerIndex, u32)>,
     forward_rate_limiter: ForwardRateLimiter,
+    nat_traversal_permits: Arc<tokio::sync::Semaphore>,
 }
 
 #[async_trait]
@@ -107,11 +260,21 @@ impl ServiceProtocol for HolePunching {
     }
 
     async fn connected(&mut self, context: ProtocolContextMutRef<'_>, version: &str) {
-        self.network_state.with_peer_registry_mut(|reg| {
-            reg.get_peer_mut(context.session.id).map(|peer| {
+        let is_registered = self.network_state.with_peer_registry_mut(|reg| {
+            if let Some(peer) = reg.get_peer_mut(context.session.id) {
                 peer.protocols.insert(context.proto_id, version.to_owned());
-            })
+                true
+            } else {
+                false
+            }
         });
+        if !is_registered {
+            debug!(
+                "Disconnect unregistered session {:?} attempting to open hole punching protocol",
+                context.session.id
+            );
+            let _ = context.disconnect(context.session.id).await;
+        }
     }
 
     async fn disconnected(&mut self, context: ProtocolContextMutRef<'_>) {
@@ -122,6 +285,16 @@ impl ServiceProtocol for HolePunching {
     async fn received(&mut self, context: ProtocolContextMutRef<'_>, data: bytes::Bytes) {
         let session_id = context.session.id;
         trace!("HolePunching.received session={}", session_id);
+        if self
+            .network_state
+            .with_peer_registry(|reg| reg.get_peer(session_id).is_none())
+        {
+            debug!(
+                "Ignore hole punching message from unregistered session {:?}",
+                session_id
+            );
+            return;
+        }
 
         let msg = match packed::HolePunchingMessageReader::from_slice(&data) {
             Ok(msg) => msg.to_enum(),
@@ -220,8 +393,7 @@ impl ServiceProtocol for HolePunching {
         let status = self.network_state.connection_status();
 
         let now = unix_time_as_millis();
-        self.pending_delivered
-            .retain(|_, (_, t)| elapsed_millis(now, *t) < TIMEOUT);
+        self.pending_delivered.retain_fresh(now, TIMEOUT);
         self.inflight_requests
             .retain(|_, t| elapsed_millis(now, *t) < TIMEOUT);
         self.cleanup_rate_limiters();
@@ -256,6 +428,10 @@ impl ServiceProtocol for HolePunching {
                     packed::AddressVec::new_builder().extend(iter).build()
                 }
             };
+            if listen_addrs.is_empty() {
+                debug!("Skip hole punching broadcast: no local listen address available");
+                return;
+            }
 
             let mut inflight = Vec::new();
             for i in addrs {
@@ -328,10 +504,19 @@ impl HolePunching {
                 bind_addr
             },
             network_state,
-            pending_delivered: HashMap::new(),
+            global_ip_only: true,
+            pending_delivered: PendingDelivered::new(
+                MAX_PENDING_DELIVERED_ENTRIES,
+                MAX_PENDING_DELIVERED_BYTES,
+                MAX_PENDING_DELIVERED_ENTRIES_PER_RELAY,
+                MAX_PENDING_DELIVERED_BYTES_PER_RELAY,
+            ),
             inflight_requests: HashMap::new(),
             rate_limiter,
             forward_rate_limiter,
+            nat_traversal_permits: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_NAT_TRAVERSALS,
+            )),
         }
     }
 
@@ -355,22 +540,6 @@ impl HolePunching {
             .check_key((from.clone(), to.clone(), msg_item_id), now)
     }
 
-    #[cfg(test)]
-    pub(super) fn forward_rate_limiter_len(&self) -> usize {
-        self.forward_rate_limiter.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn check_forward_rate_limit_at_for_test(
-        &mut self,
-        from: &PeerId,
-        to: &PeerId,
-        msg_item_id: u32,
-        now: u64,
-    ) -> bool {
-        self.check_forward_rate_limit_at(from, to, msg_item_id, now)
-    }
-
     fn cleanup_rate_limiters(&mut self) {
         self.rate_limiter.retain_recent();
         self.rate_limiter.shrink_to_fit();
@@ -381,12 +550,4 @@ impl HolePunching {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::elapsed_millis;
-
-    #[test]
-    fn elapsed_millis_saturates_when_clock_moves_backwards() {
-        assert_eq!(elapsed_millis(100, 200), 0);
-        assert_eq!(elapsed_millis(200, 100), 100);
-    }
-}
+mod tests;

@@ -145,17 +145,18 @@ fn mixed_status_cascade_preserves_counts_until_drained() {
         201,
     );
     let tip = entry(
-        build_tx(vec![(&middle.transaction().hash(), 0)], 1),
+        build_tx_with_dep(
+            vec![(&middle.transaction().hash(), 0)],
+            vec![(&Byte32::zero(), 2)],
+            1,
+        ),
         30,
         63,
         305,
     );
     let unrelated = entry(build_tx(vec![(&Byte32::zero(), 9)], 1), 40, 74, 499);
     let new = entry(
-        build_tx(
-            vec![(&Byte32::zero(), 0), (&tip.transaction().hash(), 0)],
-            1,
-        ),
+        build_tx(vec![(&Byte32::zero(), 0), (&Byte32::zero(), 2)], 1),
         1,
         88,
         613,
@@ -205,11 +206,15 @@ fn limit_size_keeps_the_lowest_fee_consumer_across_eviction_rounds() {
         assert_eq!(pool.pool_map.total_tx_size, pool.config.max_tx_pool_size);
         insert(&mut pool.pool_map, &new, Pending, &[&parent]);
         let id = new.proposal_short_id();
-        assert_eq!(pool.pool_map.next_evict_entry(Pending), Some(id.clone()));
+        assert_eq!(
+            pool.pool_map
+                .next_evict_entry(|entry| entry.status == Pending)
+                .map(|entry| entry.id.clone()),
+            Some(id)
+        );
         survivors.push(new);
         let expected: Vec<_> = survivors.iter().map(|tx| (tx, Pending)).collect();
-        let rejection = pool.limit_size(&callbacks, Some(&id));
-        assert!(rejection.is_none(), "unexpected rejection: {rejection:?}");
+        pool.limit_size(&callbacks);
         assert_pool(&pool.pool_map, &expected);
     }
     drain(
@@ -244,20 +249,22 @@ fn assert_rejected_without_changes(
 #[test]
 fn overflow_rejects_before_eviction_but_exact_max_is_allowed() {
     let parent = reference(1, 10);
+    let unrelated = entry(build_tx(vec![(&Byte32::zero(), 9)], 1), 40, 100, 700);
     let mut pool = PoolMap::new(1);
     insert(&mut pool, &parent, Pending, &[]);
-    let size = usize::MAX - parent.size;
-    let cycles = u64::MAX - parent.cycles;
+    insert(&mut pool, &unrelated, Pending, &[]);
+    let size = usize::MAX - unrelated.size;
+    let cycles = u64::MAX - unrelated.cycles;
     for tx in [consumer(size + 1, 1), consumer(1, cycles + 1)] {
         assert!(matches!(
-            assert_rejected_without_changes(&mut pool, tx, &[&parent]),
+            assert_rejected_without_changes(&mut pool, tx, &[&parent, &unrelated]),
             Reject::Full(_)
         ));
     }
-    // Same topology and transaction ID, with both pre-eviction sums exactly MAX.
+    // Same topology and transaction ID, with both post-eviction sums exactly MAX.
     let new = consumer(size, cycles);
     insert(&mut pool, &new, Pending, &[&parent]);
-    assert_pool(&pool, &[(&new, Pending)]);
+    assert_pool(&pool, &[(&unrelated, Pending), (&new, Pending)]);
 }
 
 #[test]

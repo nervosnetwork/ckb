@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/nervosnetwork/ckb/compare/ckb-jsonrpc-types-v1.2.1...ckb-jsonrpc-types-v1.3.0) - 2026-12-28
+
+### Added
+
+- *(tx-pool)* bound network and dry-run verification CPU time (by @zhangsoledad)
+
+### Changed
+
+- *(test)* move inline unit tests into dedicated modules (by @chenyukang)
+- *(deps)* upgrade faster-hex to 2.0 (#5381) (by @zhangsoledad)
+- *(deps)* upgrade faster-hex to 1.0 (#5339) (by @zhangsoledad)
+
+### Fixed
+
+- *(tx-pool)* handle transaction verification panics (by @mohanson)
+- *(script)* use strict validation mode in tx pool and update ckb-vm to 0.24.16 (by @mohanson)
+
+### Contributors
+
+- @mohanson
+- @chenyukang
+- @zhangsoledad
+
 ## [1.2.1](https://github.com/nervosnetwork/ckb/compare/ckb-jsonrpc-types-v1.2.0...ckb-jsonrpc-types-v1.2.1) - 2026-09-28
 
 ### Removed

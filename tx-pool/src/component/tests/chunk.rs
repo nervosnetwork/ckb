@@ -1,5 +1,5 @@
 use crate::callback::Callbacks;
-use crate::component::orphan::OrphanPool;
+use crate::component::RemoteTx;
 use crate::component::tests::util::build_tx;
 use crate::component::verify_queue::{Entry, VerifyQueue};
 use crate::pool::TxPool;
@@ -12,7 +12,7 @@ use ckb_db::RocksDB;
 use ckb_fee_estimator::FeeEstimator;
 use ckb_network::SessionId;
 use ckb_network::network::TransportType;
-use ckb_network::{Flags, NetworkService, NetworkState};
+use ckb_network::{Flags, NetworkService, NetworkState, PeerIndex};
 use ckb_proposal_table::ProposalView;
 use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
@@ -30,11 +30,37 @@ use tokio::sync::{RwLock, mpsc};
 use tokio::time::sleep;
 
 const MAX_TX_VERIFY_CYCLES: u64 = 70_000_000;
-const UNUSED_SNAPSHOT_COLUMNS: u32 = 1;
+
+#[test]
+fn verify_queue_preserves_proposal_and_relay_origin() {
+    let mut queue = VerifyQueue::new(MAX_TX_VERIFY_CYCLES);
+    let local = build_tx(vec![(&H256([1; 32]).into(), 0)], 1);
+    let proposal = build_tx(vec![(&H256([2; 32]).into(), 0)], 1);
+    let relay = build_tx(vec![(&H256([3; 32]).into(), 0)], 1);
+    queue.add_tx(local.clone(), false, None).unwrap();
+    queue.add_tx(proposal.clone(), true, None).unwrap();
+    queue
+        .add_tx(relay.clone(), false, Some(RemoteTx::relay(1.into(), 1)))
+        .unwrap();
+
+    let proposed = queue.pop_front(false).unwrap();
+    assert_eq!(proposed.tx, proposal);
+    assert!(proposed.is_proposal);
+    assert!(proposed.remote.is_none());
+    let local = queue.remove_tx_by_hash(&local.hash()).unwrap();
+    assert!(!local.is_proposal);
+    assert!(local.remote.is_none());
+    let relayed = queue.pop_front(false).unwrap();
+    assert_eq!(relayed.tx, relay);
+    assert!(!relayed.is_proposal);
+    assert_eq!(relayed.remote, Some(RemoteTx::relay(1.into(), 1)));
+}
+
 #[tokio::test]
 async fn verify_queue_basic() {
     let tx = TransactionBuilder::default().build();
     let entry = Entry {
+        is_proposal: false,
         tx: tx.clone(),
         remote: None,
     };
@@ -115,7 +141,7 @@ async fn test_verify_different_cycles() {
         count
     });
 
-    let remote = |cycles| Some((cycles, SessionId::default()));
+    let remote = |cycles| Some(RemoteTx::relay(SessionId::default(), cycles));
 
     let tx0 = build_tx(vec![(&H256([0; 32]).into(), 0)], 1);
     assert!(queue.add_tx(tx0.clone(), false, remote(1001)).unwrap());
@@ -211,7 +237,7 @@ async fn verify_queue_renotify_does_not_store_permit() {
 #[tokio::test]
 async fn verify_queue_pops_proposals_by_arrival_order() {
     let mut queue = VerifyQueue::new(MAX_TX_VERIFY_CYCLES);
-    let remote = |cycles| Some((cycles, SessionId::default()));
+    let remote = |cycles| Some(RemoteTx::relay(SessionId::default(), cycles));
 
     let tx0 = build_tx(vec![(&H256([0; 32]).into(), 0)], 1);
     assert!(queue.add_tx(tx0.clone(), false, remote(1001)).unwrap());
@@ -252,22 +278,25 @@ async fn verify_queue_pops_proposals_by_arrival_order() {
 #[tokio::test]
 async fn verify_queue_remove() {
     let entry1 = Entry {
+        is_proposal: false,
         tx: TransactionBuilder::default()
             .set_outputs_data(vec![Default::default()])
             .build(),
-        remote: Some((1, SessionId::new(1))),
+        remote: Some(RemoteTx::relay(SessionId::new(1), 1)),
     };
     let entry1_id = entry1.tx.proposal_short_id();
     eprintln!("entry1_id: {:?}", entry1_id);
     let entry2 = Entry {
+        is_proposal: false,
         tx: TransactionBuilder::default()
             .set_cell_deps(vec![Default::default(), Default::default()])
             .build(),
-        remote: Some((2, SessionId::new(2))),
+        remote: Some(RemoteTx::relay(SessionId::new(2), 2)),
     };
     let entry2_id = entry2.tx.proposal_short_id();
     eprintln!("entry2_id: {:?}", entry2_id);
     let entry3 = Entry {
+        is_proposal: false,
         tx: TransactionBuilder::default().build(),
         remote: None,
     };
@@ -275,6 +304,7 @@ async fn verify_queue_remove() {
     eprintln!("entry3_id: {:?}", entry3_id);
 
     let entry4 = Entry {
+        is_proposal: false,
         tx: TransactionBuilder::default()
             .set_cell_deps(vec![
                 Default::default(),
@@ -282,7 +312,7 @@ async fn verify_queue_remove() {
                 Default::default(),
             ])
             .build(),
-        remote: Some((4, SessionId::new(1))),
+        remote: Some(RemoteTx::relay(SessionId::new(1), 4)),
     };
     let entry4_id = entry4.tx.proposal_short_id();
 
@@ -315,7 +345,14 @@ async fn verify_queue_remove() {
     assert!(queue.contains_key(&entry3_id));
     assert!(queue.contains_key(&entry4_id));
 
-    queue.remove_txs_by_peer(&SessionId::new(1));
+    let removed: std::collections::HashSet<_> = queue
+        .remove_txs_by_peer(&SessionId::new(1))
+        .into_iter()
+        .collect();
+    assert_eq!(
+        removed,
+        [entry1.tx.hash(), entry4.tx.hash()].into_iter().collect()
+    );
 
     assert!(!queue.contains_key(&entry1_id));
     assert!(!queue.contains_key(&entry4_id));
@@ -342,7 +379,7 @@ pub(super) fn tx_pool_config() -> TxPoolConfig {
 pub(super) fn snapshot(consensus: Arc<Consensus>) -> Arc<Snapshot> {
     let tmp_dir = TempDir::new().expect("create temp dir");
     let store = ChainDB::new(
-        RocksDB::open_in(&tmp_dir, UNUSED_SNAPSHOT_COLUMNS),
+        RocksDB::open_in(&tmp_dir, ckb_db_schema::COLUMNS),
         Default::default(),
     );
     Arc::new(Snapshot::new(
@@ -377,7 +414,7 @@ fn limit_size_recovers_stale_totals_when_pool_becomes_empty() {
 
     pool.pool_map.total_tx_size = 101;
     pool.pool_map.total_tx_cycles = 500;
-    assert!(pool.limit_size(&callbacks, None).is_none());
+    pool.limit_size(&callbacks);
     assert_eq!(
         (pool.pool_map.total_tx_size, pool.pool_map.total_tx_cycles),
         (0, 0)
@@ -392,10 +429,7 @@ fn limit_size_recovers_stale_totals_when_pool_becomes_empty() {
     pool.pool_map.total_tx_size += 101;
     pool.pool_map.total_tx_cycles += 500;
 
-    assert!(matches!(
-        pool.limit_size(&callbacks, Some(&id)),
-        Some(Reject::Full(_))
-    ));
+    pool.limit_size(&callbacks);
     assert_eq!(rejected.try_recv().unwrap(), id);
     assert!(rejected.try_recv().is_err());
     assert!(pool.pool_map.entries.is_empty());
@@ -433,7 +467,7 @@ fn network(consensus: &Consensus) -> ckb_network::NetworkController {
     .expect("start test network service")
 }
 
-fn service() -> TxPoolService {
+pub(super) fn service() -> TxPoolService {
     service_with_relay_receiver().0
 }
 
@@ -447,7 +481,6 @@ fn service_with_relay_receiver() -> (TxPoolService, ckb_channel::Receiver<TxVeri
     (
         TxPoolService {
             tx_pool: Arc::new(RwLock::new(TxPool::new(config.clone(), snapshot))),
-            orphan: Arc::new(RwLock::new(OrphanPool::new())),
             consensus: Arc::clone(&consensus),
             tx_pool_config: Arc::new(config.clone()),
             block_assembler: None,
@@ -590,9 +623,7 @@ async fn all_workers_receive_commands_and_stop_after_controller_closes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submit_entry_notifies_assembler_when_gap_becomes_proposed() {
-    use crate::{
-        TxEntry, block_assembler::BlockAssembler, process::TxStatus, service::BlockAssemblerMessage,
-    };
+    use crate::{TxEntry, block_assembler::BlockAssembler, service::BlockAssemblerMessage};
     use ckb_app_config::BlockAssemblerConfig;
     use ckb_types::core::Capacity;
 
@@ -637,7 +668,7 @@ async fn submit_entry_notifies_assembler_when_gap_becomes_proposed() {
 
     // Verification began at a different tip, when the transaction was still in the gap.
     let old_tip = H256([1; 32]).into();
-    let (result, _) = service.submit_entry(old_tip, entry, TxStatus::Gap).await;
+    let (result, _) = service.submit_entry(old_tip, entry).await;
     result.unwrap();
     assert!(service.tx_pool.read().await.pool_map.has_proposed(&id));
     assert_eq!(
@@ -648,32 +679,103 @@ async fn submit_entry_notifies_assembler_when_gap_becomes_proposed() {
 }
 
 #[tokio::test]
-async fn process_orphan_tx_keeps_high_cycle_orphan_when_verify_queue_is_full() {
-    let service = service();
-    let parent = build_tx(vec![], 1);
-    let orphan = build_tx(vec![(&parent.hash(), 0)], 1);
-    let orphan_id = orphan.proposal_short_id();
+async fn queue_capacity_wakes_ready_orphans_without_another_parent_notification() {
+    for declared_cycles in [None, Some(MAX_TX_VERIFY_CYCLES + 1)] {
+        let service = service();
+        let parent = build_tx(vec![], 1);
+        let child = build_tx(vec![(&parent.hash(), 0)], 1);
+        let filler = build_tx(vec![(&H256([42; 32]).into(), 0)], 6);
+        let origin = RemoteTx {
+            peer: 3.into(),
+            declared_cycles,
+        };
+        service
+            .submit_remote_tx(filler.clone(), 1, 5.into())
+            .await
+            .unwrap();
+        service
+            .add_orphan(child.clone(), origin, parent.output_pts()[0].clone())
+            .await;
+        service
+            .verify_queue
+            .write()
+            .await
+            .set_total_tx_size_for_test(256_000_000 - 1);
+        service.process_orphan_tx(&parent).await;
+        let mut queue = service.verify_queue.write().await;
+        assert!(queue.orphans.get_by_tx_hash(&child.hash()).is_some());
+        assert!(queue.get_tx_by_hash(&child.hash()).is_none());
+        assert_eq!(queue.pop_front(false).unwrap().tx, filler);
+        let retry = queue.pop_front(false).unwrap();
+        assert_eq!(retry.tx, child);
+        assert_eq!(retry.remote, Some(origin));
+        assert_eq!(retry.is_proposal, declared_cycles.is_none());
+        assert_eq!(queue.orphans.len(), 0);
+    }
+}
 
-    service
-        .add_orphan(orphan.clone(), 1.into(), MAX_TX_VERIFY_CYCLES + 1)
-        .await;
-    service
-        .verify_queue
-        .write()
-        .await
-        .set_total_tx_size_for_test(256_000_000 - 1);
-
-    let service_clone = service.clone();
-    let handle = tokio::spawn(async move {
-        service_clone.process_orphan_tx(&parent).await;
-    });
-    assert!(
-        handle.await.is_ok(),
-        "full verify queue should not panic while requeueing a high-cycle orphan"
-    );
-
-    assert!(service.orphan.read().await.contains_key(&orphan_id));
-    assert!(!service.verify_queue.read().await.contains_key(&orphan_id));
+#[tokio::test]
+async fn clearing_or_banning_discards_ready_orphans_before_refilling() {
+    for clear in [false, true] {
+        let (service, results) = service_with_relay_receiver();
+        let peer = 3.into();
+        let parent = build_tx(vec![], 1);
+        let missing = parent.output_pts()[0].clone();
+        let ready = build_tx(vec![(&parent.hash(), 0)], 1);
+        let other = build_tx(vec![(&parent.hash(), 0)], 2);
+        let still_missing = build_tx(vec![(&H256([8; 32]).into(), 0)], 1);
+        let filler = build_tx(vec![(&H256([7; 32]).into(), 0)], 8);
+        let mut queue = service.verify_queue.write().await;
+        queue
+            .add_tx(filler, false, Some(RemoteTx::relay(peer, 1)))
+            .unwrap();
+        queue.set_total_tx_size_for_test(256_000_000 - 1);
+        for (tx, sender) in [(&ready, peer), (&other, 4.into())] {
+            queue
+                .orphans
+                .add_orphan_tx(tx.clone(), RemoteTx::relay(sender, 1), missing.clone());
+            queue.retry_orphan(&tx.proposal_short_id(), &missing, None);
+        }
+        queue.orphans.add_orphan_tx(
+            still_missing.clone(),
+            RemoteTx::relay(peer, 1),
+            still_missing.input_pts_iter().next().unwrap(),
+        );
+        if clear {
+            queue.clear();
+            assert!(queue.is_empty());
+            assert_eq!(queue.orphans.len(), 1);
+            assert!(
+                queue
+                    .orphans
+                    .get_by_tx_hash(&still_missing.hash())
+                    .is_some()
+            );
+        } else {
+            drop(queue);
+            let malformed = TransactionBuilder::default().build();
+            assert!(
+                service
+                    .notify_tx(malformed, Some(peer))
+                    .await
+                    .unwrap_err()
+                    .is_malformed_tx()
+            );
+            let refetched: std::collections::HashSet<_> = results
+                .try_iter()
+                .filter_map(|result| match result {
+                    TxVerificationResult::Refetch { tx_hash } => Some(tx_hash),
+                    _ => None,
+                })
+                .collect();
+            assert!(refetched.contains(&ready.hash()));
+            assert!(refetched.contains(&still_missing.hash()));
+            queue = service.verify_queue.write().await;
+            assert_eq!(queue.pop_front(false).unwrap().tx, other);
+            assert!(queue.is_empty());
+            assert_eq!(queue.orphans.len(), 0);
+        }
+    }
 }
 
 #[tokio::test]
@@ -716,7 +818,7 @@ async fn notify_tx_notifies_relayer_when_verify_queue_is_full() {
         .await
         .set_total_tx_size_for_test(256_000_000 - 1);
 
-    let ret = service.notify_tx(tx).await;
+    let ret = service.notify_tx(tx, None).await;
 
     assert!(matches!(ret, Err(crate::error::Reject::Full(_))));
     match tx_relay_receiver
@@ -728,4 +830,527 @@ async fn notify_tx_notifies_relayer_when_verify_queue_is_full() {
         }
         _ => panic!("expected reject notification"),
     }
+}
+
+#[tokio::test]
+async fn interrupted_relay_and_proposal_verification_releases_without_recording() {
+    let (service, receiver) = service_with_relay_receiver();
+    let snapshot = service.tx_pool.read().await.cloned_snapshot();
+    let tx = build_tx(vec![(&H256([1; 32]).into(), 0)], 1);
+    let tmp = tempfile::tempdir().unwrap();
+    service.tx_pool.write().await.recent_reject =
+        Some(crate::component::recent_reject::RecentReject::build(tmp.path(), 1, 10, -1).unwrap());
+    for reject in [
+        crate::error::Reject::ExcessiveVerifyTime,
+        crate::error::Reject::Verification(
+            ckb_script::ScriptError::Interrupts.unknown_source().into(),
+        ),
+    ] {
+        for remote in [Some(RemoteTx::relay(1.into(), 1)), None] {
+            service
+                .after_process(tx.clone(), remote, &snapshot, &Err(reject.clone()))
+                .await;
+            assert!(matches!(
+                receiver
+                    .try_recv()
+                    .expect("interrupted verification must release the known marker"),
+                TxVerificationResult::Reject { tx_hash } if tx_hash == tx.hash()
+            ));
+        }
+    }
+    assert!(receiver.try_recv().is_err(), "one completion per attempt");
+    let pool = service.tx_pool.read().await;
+    let recent = pool.recent_reject.as_ref().unwrap();
+    assert!(recent.get(&tx.hash()).unwrap().is_none());
+    assert_eq!(recent.get_estimate_total_keys_num(), 0);
+}
+
+#[tokio::test]
+async fn notify_tx_from_remote_peer_bans_its_malformed_tx_and_drops_its_queued_txs() {
+    let (service, _tx_relay_receiver) = service_with_relay_receiver();
+    let peer: PeerIndex = 1.into();
+
+    // A tx supplied by `peer` is waiting in the verify queue.
+    let queued = build_tx(vec![(&H256([2; 32]).into(), 0)], 1);
+    let queued_id = queued.proposal_short_id();
+    assert!(
+        service
+            .submit_remote_tx(queued, MAX_TX_VERIFY_CYCLES, peer)
+            .await
+            .is_ok()
+    );
+    assert!(service.verify_queue.read().await.contains_key(&queued_id));
+
+    // A malformed tx supplied by the same peer is attributed to it: the peer
+    // is penalized and its queued txs are removed.
+    let malformed = TransactionBuilder::default().build();
+    let ret = service.notify_tx(malformed, Some(peer)).await;
+    assert!(matches!(ret, Err(ref reject) if reject.is_malformed_tx()));
+    assert!(!service.verify_queue.read().await.contains_key(&queued_id));
+}
+
+#[tokio::test]
+async fn worker_attributes_proposal_script_rejection_to_its_sender() {
+    use crate::verify_mgr::VerifyMgr;
+    use ckb_stop_handler::CancellationToken;
+    use ckb_types::{
+        core::Capacity,
+        packed::{CellInput, CellOutput, OutPoint},
+        prelude::*,
+    };
+
+    let service = service();
+    let peer: PeerIndex = 1.into();
+    let output = CellOutput::new_builder()
+        .capacity(Capacity::bytes(100).unwrap())
+        .build();
+    let funding = TransactionBuilder::default()
+        .output(output.clone())
+        .output_data(ckb_types::bytes::Bytes::new())
+        .build();
+    service
+        .tx_pool
+        .write()
+        .await
+        .add_pending(crate::TxEntry::dummy_resolve(
+            funding.clone(),
+            0,
+            Capacity::zero(),
+            1,
+        ))
+        .unwrap();
+    let tx = TransactionBuilder::default()
+        .input(CellInput::new(OutPoint::new(funding.hash(), 0), 0))
+        .output(output)
+        .output_data(ckb_types::bytes::Bytes::new())
+        .build();
+    // The input resolves, but its lock script has no matching cell dep.
+    let reject = service.test_accept_tx(tx.clone()).await.unwrap_err();
+    assert!(
+        matches!(reject, crate::error::Reject::Verification(ref error) if error.kind() == ckb_error::ErrorKind::Script),
+        "{reject:?}"
+    );
+    assert!(service.notify_tx(tx, Some(peer)).await.unwrap());
+
+    let same_peer = build_tx(vec![(&H256([2; 32]).into(), 0)], 1);
+    let other_peer = build_tx(vec![(&H256([3; 32]).into(), 0)], 1);
+    service
+        .submit_remote_tx(same_peer.clone(), 1, peer)
+        .await
+        .unwrap();
+    service
+        .submit_remote_tx(other_peer.clone(), 1, 2.into())
+        .await
+        .unwrap();
+
+    let stop = CancellationToken::new();
+    let (_commands, rx) = watch::channel(ckb_script::ChunkCommand::Resume);
+    let mut mgr = VerifyMgr::new(service.clone(), rx, stop.clone());
+    let worker = tokio::spawn(async move { mgr.run().await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while service
+            .verify_queue
+            .read()
+            .await
+            .orphans
+            .get(&other_peer.proposal_short_id())
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    worker.await.unwrap();
+    assert!(
+        !service
+            .verify_queue
+            .read()
+            .await
+            .contains_key(&same_peer.proposal_short_id())
+    );
+    assert!(
+        service
+            .verify_queue
+            .read()
+            .await
+            .orphans
+            .get(&same_peer.proposal_short_id())
+            .is_none()
+    );
+}
+
+async fn insert_pending(service: &TxPoolService, tx: ckb_types::core::TransactionView) {
+    let entry = crate::TxEntry::dummy_resolve(tx, 0, ckb_types::core::Capacity::zero(), 1);
+    service.tx_pool.write().await.add_pending(entry).unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_notifications_use_the_full_pool_hash() {
+    use ckb_types::{packed::Byte32, prelude::*};
+    let (service, results) = service_with_relay_receiver();
+    let tx = build_tx(vec![(&H256([1; 32]).into(), 0)], 1);
+    let mut other_hash = tx.hash().as_slice().to_vec();
+    other_hash[31] ^= 1;
+    let other = tx
+        .clone()
+        .fake_hash(Byte32::from_slice(&other_hash).unwrap());
+    assert_eq!(tx.proposal_short_id(), other.proposal_short_id());
+    let peer = 1.into();
+    for orphaned in [false, true] {
+        if orphaned {
+            service
+                .add_orphan(
+                    tx.clone(),
+                    RemoteTx::relay(peer, 1),
+                    tx.input_pts_iter().next().unwrap(),
+                )
+                .await;
+        } else {
+            service.notify_tx(tx.clone(), Some(peer)).await.unwrap();
+        }
+        for candidate in [&tx, &other] {
+            assert!(matches!(
+                service.notify_tx(candidate.clone(), Some(peer)).await,
+                Err(crate::error::Reject::Duplicated(_))
+            ));
+            if candidate.hash() != tx.hash() {
+                assert!(
+                    matches!(results.try_recv(), Ok(TxVerificationResult::Reject { tx_hash }) if tx_hash == candidate.hash())
+                );
+            }
+            assert!(results.is_empty());
+        }
+        assert!(service.remove_tx(tx.hash()).await);
+    }
+    insert_pending(&service, tx.clone()).await;
+
+    for peer in [None, Some(1.into())] {
+        for candidate in [&tx, &other] {
+            service.notify_tx(candidate.clone(), peer).await.unwrap();
+            let entry = service.verify_queue.write().await.pop_front(false).unwrap();
+            let (result, snapshot) = service
+                ._process_tx(entry.tx.clone(), None, None, None)
+                .await
+                .unwrap();
+            assert!(matches!(result, Err(crate::error::Reject::Duplicated(_))));
+            service
+                .after_process(entry.tx, entry.remote, &snapshot, &result)
+                .await;
+            if candidate.hash() != tx.hash() && peer.is_some() {
+                assert!(
+                    matches!(results.try_recv(), Ok(TxVerificationResult::Reject { tx_hash }) if tx_hash == candidate.hash())
+                );
+            } else if candidate.hash() == tx.hash() && peer.is_none() {
+                assert!(
+                    matches!(results.try_recv(), Ok(TxVerificationResult::Ok { original_peer: None, tx_hash }) if tx_hash == tx.hash())
+                );
+            }
+            assert!(results.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_proposal_retries_when_each_parent_arrives() {
+    let (service, results) = service_with_relay_receiver();
+    let first = build_tx(vec![], 1);
+    let second = build_tx(vec![], 2);
+    let child = build_tx(vec![(&first.hash(), 0), (&second.hash(), 0)], 1);
+    let peer = 3.into();
+    service.notify_tx(child.clone(), Some(peer)).await.unwrap();
+
+    for parent in [&first, &second] {
+        let entry = service.verify_queue.write().await.pop_front(false).unwrap();
+        let (result, snapshot) = service
+            ._process_tx(entry.tx.clone(), None, None, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&result, Err(crate::error::Reject::Resolve(ckb_types::core::error::OutPointError::Unknown(point))) if point.tx_hash() == parent.hash())
+        );
+        service
+            .after_process(entry.tx, entry.remote, &snapshot, &result)
+            .await;
+        assert!(
+            matches!(results.try_recv(), Ok(TxVerificationResult::UnknownParents { peer: sender, .. }) if sender == peer)
+        );
+        insert_pending(&service, parent.clone()).await;
+
+        let queue = service.verify_queue.read().await;
+        let retry = service.process_orphan_tx(parent);
+        tokio::pin!(retry);
+        assert!(futures_util::poll!(&mut retry).is_pending());
+        assert!(queue.get_tx_by_hash(&child.hash()).is_none());
+        drop(queue);
+        retry.await;
+    }
+
+    let retry = service.verify_queue.write().await.pop_front(false).unwrap();
+    assert_eq!(retry.tx, child);
+    assert!(retry.is_proposal);
+    assert_eq!(
+        retry.remote,
+        Some(RemoteTx {
+            peer,
+            declared_cycles: None
+        })
+    );
+    assert_eq!(service.verify_queue.read().await.orphans.len(), 0);
+}
+
+#[tokio::test]
+async fn parent_accepted_before_orphan_registration_wakes_the_retry() {
+    let (service, _) = service_with_relay_receiver();
+    let parent = build_tx(vec![], 1);
+    let child = build_tx(vec![(&parent.hash(), 0)], 1);
+    service
+        .notify_tx(child.clone(), Some(3.into()))
+        .await
+        .unwrap();
+    let entry = service.verify_queue.write().await.pop_front(false).unwrap();
+    let (result, snapshot) = service
+        ._process_tx(entry.tx.clone(), None, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(crate::error::Reject::Resolve(
+            ckb_types::core::error::OutPointError::Unknown(_)
+        ))
+    ));
+    insert_pending(&service, parent.clone()).await;
+    service.process_orphan_tx(&parent).await;
+    service
+        .after_process(entry.tx, entry.remote, &snapshot, &result)
+        .await;
+    assert!(
+        service
+            .verify_queue
+            .read()
+            .await
+            .get_tx_by_hash(&child.hash())
+            .is_some()
+    );
+    assert_eq!(service.verify_queue.read().await.orphans.len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proposal_requests_and_resolves_missing_cell_deps() {
+    for grouped in [false, true] {
+        use ckb_types::core::error::OutPointError;
+        use ckb_types::{
+            bytes::Bytes,
+            core::{Capacity, DepType, ScriptHashType},
+            packed::{CellDep, CellInput, CellOutput, OutPoint, OutPointVec, Script},
+            prelude::*,
+        };
+        let (service, results) = service_with_relay_receiver();
+        let binary =
+            Bytes::from_static(include_bytes!("../../../../script/testdata/always_success"));
+        let lock = Script::new_builder()
+            .code_hash(CellOutput::calc_data_hash(&binary))
+            .hash_type(ScriptHashType::Data)
+            .build();
+        let spendable = CellOutput::new_builder()
+            .capacity(Capacity::bytes(1000).unwrap())
+            .lock(lock)
+            .build();
+        let code_cell = CellOutput::new_builder()
+            .capacity(Capacity::bytes(100_000).unwrap())
+            .build();
+        let source = TransactionBuilder::default()
+            .output(spendable.clone())
+            .output_data(Bytes::new())
+            .build();
+        let dep = TransactionBuilder::default()
+            .output(code_cell)
+            .output_data(binary)
+            .build();
+        let missing = OutPoint::new(dep.hash(), 0);
+        let dependency = if grouped {
+            let members = OutPointVec::new_builder()
+                .push(missing.clone())
+                .build()
+                .as_bytes();
+            let group = TransactionBuilder::default()
+                .output(
+                    CellOutput::new_builder()
+                        .capacity(Capacity::bytes(500).unwrap())
+                        .build(),
+                )
+                .output_data(members)
+                .build();
+            let group_point = OutPoint::new(group.hash(), 0);
+            insert_pending(&service, group).await;
+            CellDep::new_builder()
+                .out_point(group_point)
+                .dep_type(DepType::DepGroup)
+                .build()
+        } else {
+            CellDep::new_builder().out_point(missing.clone()).build()
+        };
+        let child = TransactionBuilder::default()
+            .input(CellInput::new(OutPoint::new(source.hash(), 0), 0))
+            .cell_dep(dependency)
+            .output(spendable)
+            .output_data(Bytes::new())
+            .build();
+        let expected_parents = std::collections::HashSet::from([source.hash(), dep.hash()]);
+        insert_pending(&service, source).await;
+        service
+            .notify_tx(child.clone(), Some(3.into()))
+            .await
+            .unwrap();
+        let entry = service.verify_queue.write().await.pop_front(false).unwrap();
+        let (result, snapshot) = service
+            ._process_tx(entry.tx.clone(), None, None, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&result, Err(crate::error::Reject::Resolve(OutPointError::Unknown(point))) if point == &missing),
+            "{result:?}"
+        );
+        service
+            .after_process(entry.tx, entry.remote, &snapshot, &result)
+            .await;
+        let TxVerificationResult::UnknownParents { parents, .. } = results.try_recv().unwrap()
+        else {
+            panic!("expected missing parent notification");
+        };
+        assert!(
+            service
+                .verify_queue
+                .read()
+                .await
+                .orphans
+                .get_by_tx_hash(&child.hash())
+                .is_some()
+        );
+        insert_pending(&service, dep.clone()).await;
+        service.process_orphan_tx(&dep).await;
+
+        assert_eq!(parents, expected_parents);
+        let retry = service.verify_queue.write().await.pop_front(false).unwrap();
+        assert_eq!(retry.tx, child);
+        let (result, snapshot) = service
+            ._process_tx(retry.tx.clone(), None, None, None)
+            .await
+            .unwrap();
+        result.as_ref().unwrap();
+        service
+            .after_process(retry.tx, retry.remote, &snapshot, &result)
+            .await;
+        assert!(
+            service
+                .tx_pool
+                .read()
+                .await
+                .pool_map
+                .get_by_tx_hash(&child.hash())
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn remove_transaction_during_orphan_promotion() {
+    let service = service();
+    let parent = build_tx(vec![], 1);
+    let child = build_tx(vec![(&parent.hash(), 0)], 1);
+    service
+        .add_orphan(
+            child.clone(),
+            RemoteTx {
+                peer: 3.into(),
+                declared_cycles: None,
+            },
+            parent.output_pts()[0].clone(),
+        )
+        .await;
+    let queue = service.verify_queue.read().await;
+    let transfer = service.process_orphan_tx(&parent);
+    tokio::pin!(transfer);
+    assert!(futures_util::poll!(&mut transfer).is_pending());
+    let remove = service.remove_tx(child.hash());
+    tokio::pin!(remove);
+    assert!(futures_util::poll!(&mut remove).is_pending());
+    drop(queue);
+    transfer.await;
+    assert!(remove.await);
+    assert!(
+        service
+            .verify_queue
+            .read()
+            .await
+            .pending_tx(&child.proposal_short_id())
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn attached_cellbase_wakes_a_waiting_proposal() {
+    let service = service();
+    let block = service.consensus.genesis_block().clone();
+    let cellbase = block.transaction(0).unwrap();
+    let child = build_tx(vec![(&cellbase.hash(), 0)], 1);
+    service
+        .add_orphan(
+            child.clone(),
+            RemoteTx {
+                peer: 1.into(),
+                declared_cycles: None,
+            },
+            cellbase.output_pts()[0].clone(),
+        )
+        .await;
+    let snapshot = service.tx_pool.read().await.cloned_snapshot();
+    service
+        .update_tx_pool_for_reorg(
+            Default::default(),
+            [block].into(),
+            Default::default(),
+            snapshot,
+        )
+        .await;
+    let retry = service.verify_queue.write().await.pop_front(false).unwrap();
+    assert_eq!(retry.tx, child);
+    assert!(retry.is_proposal);
+}
+
+#[tokio::test]
+async fn direct_orphan_retry_registers_the_next_missing_input() {
+    let (service, results) = service_with_relay_receiver();
+    let first = build_tx(vec![], 1);
+    let second = build_tx(vec![], 2);
+    let child = build_tx(vec![(&first.hash(), 0), (&second.hash(), 0)], 1);
+    let remote = RemoteTx::relay(3.into(), 1);
+    let parents_to_fetch = std::collections::HashSet::from([first.hash(), second.hash()]);
+    let result = service.process_tx(child.clone(), Some(remote)).await;
+    assert!(matches!(
+        result,
+        Err(crate::error::Reject::Resolve(
+            ckb_types::core::error::OutPointError::Unknown(_)
+        ))
+    ));
+    assert!(
+        matches!(results.try_recv(), Ok(TxVerificationResult::UnknownParents{parents, ..}) if parents == parents_to_fetch)
+    );
+    insert_pending(&service, first.clone()).await;
+    service.process_orphan_tx(&first).await;
+    assert!(
+        matches!(results.try_recv(), Ok(TxVerificationResult::UnknownParents{parents, ..}) if parents == parents_to_fetch)
+    );
+    let queue = service.verify_queue.read().await;
+    assert!(queue.is_empty());
+    assert_eq!(
+        queue
+            .orphans
+            .get_by_tx_hash(&child.hash())
+            .unwrap()
+            .missing
+            .as_ref(),
+        Some(&second.output_pts()[0])
+    );
 }

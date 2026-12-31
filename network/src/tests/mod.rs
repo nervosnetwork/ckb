@@ -5,6 +5,7 @@ mod network;
 mod peer_registry;
 mod peer_store;
 mod peer_store_db;
+mod support_protocols;
 
 fn random_addr() -> crate::multiaddr::Multiaddr {
     format!(

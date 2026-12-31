@@ -42,15 +42,25 @@ impl ServiceProtocol for DisconnectMessageProtocol {
     }
 
     async fn connected(&mut self, context: ProtocolContextMutRef<'_>, version: &str) {
-        debug!(
-            "DisconnectMessageProtocol connected, peer={}",
-            context.session.id
-        );
-        self.0.with_peer_registry_mut(|reg| {
-            reg.get_peer_mut(context.session.id).map(|peer| {
+        let session_id = context.session.id;
+        debug!("DisconnectMessageProtocol connected, peer={}", session_id);
+        let is_known = self.0.with_peer_registry_mut(|reg| {
+            if let Some(peer) = reg.get_peer_mut(session_id) {
                 peer.protocols.insert(context.proto_id, version.to_owned());
-            })
+                true
+            } else {
+                reg.is_known_session(session_id)
+            }
         });
+        if !is_known {
+            debug!(
+                "DisconnectMessageProtocol disconnect unregistered session={}",
+                session_id
+            );
+            if let Err(err) = context.disconnect(session_id).await {
+                debug!("Disconnect {:?} failed, error: {:?}", session_id, err);
+            }
+        }
     }
 
     async fn disconnected(&mut self, context: ProtocolContextMutRef<'_>) {

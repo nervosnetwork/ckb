@@ -309,6 +309,7 @@ pub(crate) struct MockProtocolContext {
     bans: Option<Mutex<Vec<BanRecord>>>,
     protocol: SupportProtocols,
     sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+    banned_peers: Mutex<Vec<(PeerIndex, Duration, String)>>,
     connected_peers: Mutex<Vec<PeerIndex>>,
 }
 
@@ -318,6 +319,7 @@ impl MockProtocolContext {
             protocol,
             bans: None,
             sent_messages: Default::default(),
+            banned_peers: Default::default(),
             connected_peers: Default::default(),
         }
     }
@@ -344,6 +346,9 @@ impl MockProtocolContext {
 
     pub(crate) fn sent_messages_len(&self) -> usize {
         self.sent_messages.lock().len()
+    }
+    pub(crate) fn banned_peers_len(&self) -> usize {
+        self.banned_peers.lock().len()
     }
 
     pub(crate) fn set_connected_peers(&self, peers: Vec<PeerIndex>) {
@@ -512,15 +517,16 @@ impl CKBProtocolContext for MockProtocolContext {
         unimplemented!();
     }
     fn ban_peer(&self, peer: PeerIndex, duration: Duration, reason: String) {
-        let record = BanRecord {
-            peer,
-            duration,
-            reason,
-        };
-        let Some(bans) = &self.bans else {
-            panic!("unexpected ban: {record:?}");
-        };
-        bans.lock().push(record);
+        self.banned_peers
+            .lock()
+            .push((peer, duration, reason.clone()));
+        if let Some(bans) = &self.bans {
+            bans.lock().push(BanRecord {
+                peer,
+                duration,
+                reason,
+            });
+        }
     }
     fn protocol_id(&self) -> ProtocolId {
         self.protocol.protocol_id()

@@ -4,6 +4,8 @@
 
 pub(crate) mod utils;
 
+mod script_hash_cache;
+
 mod ckb_2019;
 mod ckb_2021;
 #[path = "ckb_latest/mod.rs"]

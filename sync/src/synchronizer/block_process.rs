@@ -31,7 +31,7 @@ impl<'a> BlockProcess<'a> {
         }
     }
 
-    pub fn execute(self) -> crate::Status {
+    pub async fn execute(self) -> crate::Status {
         let block = Arc::new(self.message.block().to_entity().into_view());
         debug!(
             "BlockProcess received block {} {}",
@@ -41,10 +41,11 @@ impl<'a> BlockProcess<'a> {
         let shared = self.synchronizer.shared();
 
         if shared.new_block_received(&block) {
+            let hash = block.hash();
             let verify_callback = {
                 let nc: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&self.nc);
                 let peer_id: PeerIndex = self.peer;
-                let block_hash: Byte32 = block.hash();
+                let block_hash: Byte32 = hash.clone();
                 Box::new(move |verify_result: Result<bool, ckb_error::Error>| {
                     match verify_result {
                         Ok(_) => {}
@@ -74,6 +75,7 @@ impl<'a> BlockProcess<'a> {
             };
             self.synchronizer
                 .asynchronous_process_remote_block(remote_block);
+            shared.state().pending_compact_blocks().await.remove(&hash);
         }
 
         // block process is asynchronous, so we only return ignored here
