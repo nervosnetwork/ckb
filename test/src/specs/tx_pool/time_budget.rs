@@ -136,9 +136,14 @@ impl Spec for NetworkVerificationTimeBudget {
 // Prepare a valid workload that takes the direct orphan route and exceeds the
 // test-only time cap. The dry run uses the production cap to resolve its parent.
 fn fund_budget_workload(node: &Node) -> (TransactionView, TransactionView, Cycle) {
+    // Exceed the coarse Windows GetThreadTimes tick while staying below the
+    // direct-orphan cycle limit.
+    const WORKLOAD_GROUPS: u16 = 384;
+    const FUNDING_CELLBASES: u64 = 24;
+
     node.mine_until_out_bootstrap_period();
-    // Four cellbase rewards fund the 64 output cells.
-    node.mine(4);
+    // Cellbase rewards fund the output cells plus fee.
+    node.mine(FUNDING_CELLBASES);
     let tip = node.get_tip_block_number();
     let rpc = node.rpc_client();
     let code_hash = CellOutput::calc_data_hash(&Bytes::from(std::fs::read(PROGRAM).unwrap()));
@@ -153,8 +158,8 @@ fn fund_budget_workload(node: &Node) -> (TransactionView, TransactionView, Cycle
         .build();
 
     // Distinct groups each execute the existing 4,096-syscall fixture.
-    // Together they comfortably exceed 1 ms while remaining consensus-valid.
-    let outputs = (0u8..64)
+    // Together they exceed the 1 ms test cap while remaining consensus-valid.
+    let outputs = (0..WORKLOAD_GROUPS)
         .map(|group| {
             CellOutput::new_builder()
                 .capacity(capacity_bytes!(100))
@@ -163,7 +168,7 @@ fn fund_budget_workload(node: &Node) -> (TransactionView, TransactionView, Cycle
                     Script::new_builder()
                         .code_hash(code_hash.clone())
                         .hash_type(ScriptHashType::Data1)
-                        .args(Bytes::from(vec![group]))
+                        .args(Bytes::copy_from_slice(&group.to_le_bytes()))
                         .build(),
                 ))
                 .build()
@@ -173,7 +178,7 @@ fn fund_budget_workload(node: &Node) -> (TransactionView, TransactionView, Cycle
         .new_transaction_spend_tip_cellbase()
         .as_advanced_builder()
         .set_inputs(
-            (tip - 3..=tip)
+            (tip - (FUNDING_CELLBASES - 1)..=tip)
                 .map(|height| {
                     let cellbase = node.get_block_by_number(height).transactions()[0].hash();
                     CellInput::new(OutPoint::new(cellbase, 0), 0)
@@ -182,7 +187,7 @@ fn fund_budget_workload(node: &Node) -> (TransactionView, TransactionView, Cycle
         )
         .set_outputs(vec![
             CellOutput::new_builder()
-                .capacity(capacity_bytes!(6_500))
+                .capacity(capacity_bytes!(38_500))
                 .lock(node.always_success_script())
                 .build(),
         ])
@@ -193,7 +198,7 @@ fn fund_budget_workload(node: &Node) -> (TransactionView, TransactionView, Cycle
         .set_inputs(vec![CellInput::new(OutPoint::new(funding.hash(), 0), 0)])
         .cell_dep(dep)
         .set_outputs(outputs)
-        .set_outputs_data(vec![Bytes::new().pack(); 64])
+        .set_outputs_data(vec![Bytes::new().pack(); usize::from(WORKLOAD_GROUPS)])
         .build();
     // A successful dry run reports cycles and fees without admitting the tx.
     let pool_before = rpc.get_raw_tx_pool(None);
