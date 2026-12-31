@@ -8,7 +8,7 @@ use p2p::{
     multiaddr::{Multiaddr, Protocol},
     runtime,
     service::{RawSessionInfo, ServiceAsyncControl, TargetProtocol},
-    utils::{TransportType, extract_peer_id, find_type},
+    utils::extract_peer_id,
 };
 
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
         SupportProtocols,
         hole_punching::{
             ADDRS_COUNT_LIMIT, HolePunching, MAX_HOPS,
-            component::{forward_delivered, init_sync, try_nat_traversal},
+            component::{forward_delivered, init_sync, select_traversal_addrs, try_nat_traversal},
             elapsed_millis,
             status::{Status, StatusCode},
         },
@@ -156,23 +156,35 @@ impl<'a> ConnectionRequestDeliveredProcess<'a> {
                         metrics.ckb_hole_punching_active_count.inc();
                     }
 
-                    let request_start = self.protocol.inflight_requests.remove(&content.to);
+                    let Some(&start) = self.protocol.inflight_requests.get(&content.to) else {
+                        return StatusCode::Ignore.with_context("the request is not in flight");
+                    };
 
-                    match request_start {
-                        Some(start) => {
-                            let res = self.respond_sync(content.from).await;
-                            if !res.is_ok() {
-                                return res;
-                            }
-                            let now = unix_time_as_millis();
-                            let ttl = elapsed_millis(now, start);
-
-                            self.try_nat_traversal(ttl, content.listen_addrs);
-
-                            Status::ok()
-                        }
-                        None => StatusCode::Ignore.with_context("the request is not in flight"),
+                    let target_addrs =
+                        select_traversal_addrs(content.listen_addrs, self.protocol.global_ip_only);
+                    if target_addrs.is_empty() {
+                        self.protocol.inflight_requests.remove(&content.to);
+                        return StatusCode::Ignore.with_context("no valid listen address");
                     }
+
+                    let Ok(permit) = std::sync::Arc::clone(&self.protocol.nat_traversal_permits)
+                        .try_acquire_owned()
+                    else {
+                        return StatusCode::TooManyRequests
+                            .with_context("too many concurrent NAT traversals");
+                    };
+
+                    let res = self.respond_sync(content.from).await;
+                    if !res.is_ok() {
+                        return res;
+                    }
+                    self.protocol.inflight_requests.remove(&content.to);
+                    let now = unix_time_as_millis();
+                    let ttl = elapsed_millis(now, start);
+
+                    self.spawn_nat_traversal(ttl, target_addrs, permit);
+
+                    Status::ok()
                 }
             }
         }
@@ -192,6 +204,10 @@ impl<'a> ConnectionRequestDeliveredProcess<'a> {
                     .set(content)
                     .build()
                     .as_bytes();
+                if new_message.len() > SupportProtocols::HolePunching.max_frame_length() {
+                    return StatusCode::Ignore
+                        .with_context("forwarded delivery exceeds frame limit");
+                }
                 let proto_id = SupportProtocols::HolePunching.protocol_id();
                 debug!(
                     "forward the delivery to next peer {} (id: {})",
@@ -233,38 +249,23 @@ impl<'a> ConnectionRequestDeliveredProcess<'a> {
         }
     }
 
-    fn try_nat_traversal(&self, ttl: u64, remote_addrs: Vec<Multiaddr>) {
-        let tasks = remote_addrs
+    fn spawn_nat_traversal(
+        &self,
+        ttl: u64,
+        target_addrs: Vec<Multiaddr>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let tasks = target_addrs
             .into_iter()
-            .filter_map(|listen_addr| match find_type(&listen_addr) {
-                TransportType::Tcp => {
-                    if listen_addr
-                        .iter()
-                        .any(|p| matches!(p, Protocol::Ip4(_) | Protocol::Ip6(_)))
-                    {
-                        Some(Box::pin(try_nat_traversal(self.bind_addr, listen_addr)))
-                    } else {
-                        None
-                    }
-                }
-                TransportType::Memory
-                | TransportType::Onion
-                | TransportType::Ws
-                | TransportType::Wss
-                | TransportType::Tls
-                | TransportType::QuicV1 => None,
-            })
+            .map(|listen_addr| Box::pin(try_nat_traversal(self.bind_addr, listen_addr)))
             .collect::<Vec<_>>();
-
-        if tasks.is_empty() {
-            return;
-        }
 
         debug!("start NAT traversal");
 
         let control = self.p2p_control.clone();
 
         runtime::spawn(async move {
+            let _permit = permit;
             runtime::delay_for(std::time::Duration::from_millis(ttl / 2)).await;
             if let Ok(((stream, addr), _)) = select_ok(tasks).await {
                 debug!("NAT traversal success, addr: {:?}", addr);

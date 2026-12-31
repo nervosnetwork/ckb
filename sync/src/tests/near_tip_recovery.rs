@@ -125,10 +125,16 @@ fn run_isolated(
     } else {
         Instant::now() - Duration::from_secs(61)
     };
-    follower.state().pending_get_headers.write().put(
-        (peer, follower.active_chain().tip_header().hash()),
-        pending_at,
+    let key = (
+        peer,
+        follower.active_chain().tip_header().hash(),
+        GetHeadersRequestKind::Regular,
     );
+    follower
+        .state()
+        .pending_get_headers
+        .write()
+        .put(key.clone(), pending_at);
     let follower_context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
     let leader_context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
     let follower_nc: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&follower_context) as _;
@@ -143,7 +149,6 @@ fn run_isolated(
         assert!(!state.chain_sync.sent_getheaders);
     }
     if initially_throttled {
-        let key = (peer, follower.active_chain().tip_header().hash());
         assert_eq!(
             follower.state().pending_get_headers.write().get(&key),
             Some(&pending_at)

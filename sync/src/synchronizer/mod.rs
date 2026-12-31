@@ -405,7 +405,7 @@ impl Synchronizer {
             }
             packed::SyncMessageUnionReader::SendBlock(reader) => {
                 if reader.check_data() {
-                    BlockProcess::new(reader, self, peer, nc).execute()
+                    BlockProcess::new(reader, self, peer, nc).execute().await
                 } else {
                     StatusCode::ProtocolMessageIsMalformed.with_context("SendBlock is invalid")
                 }
@@ -619,19 +619,21 @@ impl Synchronizer {
                             eviction.push(*peer);
                         }
                     } else {
-                        state.chain_sync.sent_getheaders = true;
-                        state.chain_sync.timeout =
-                            now.saturating_add(EVICTION_HEADERS_RESPONSE_TIME);
-                        active_chain.send_getheaders_to_peer(
-                            nc,
-                            *peer,
-                            state
-                                .chain_sync
-                                .work_header
-                                .as_ref()
-                                .expect("work_header be assigned")
-                                .into(),
-                        );
+                        match state.chain_sync.work_header.as_ref() {
+                            Some(work_header) => {
+                                state.chain_sync.sent_getheaders = true;
+                                state.chain_sync.timeout =
+                                    now.saturating_add(EVICTION_HEADERS_RESPONSE_TIME);
+                                active_chain.send_getheaders_to_peer(nc, *peer, work_header.into());
+                            }
+                            None => {
+                                // This should not happen because `timeout` and
+                                // `work_header` are set together, evict the
+                                // peer instead of panicking.
+                                warn!("work_header is missing for peer={}, evict it", peer);
+                                eviction.push(*peer);
+                            }
+                        }
                     }
                 }
             }
@@ -888,56 +890,14 @@ impl CKBProtocolHandler for Synchronizer {
         peer_index: PeerIndex,
         data: Bytes,
     ) {
-        let msg = match packed::SyncMessageReader::from_compatible_slice(&data) {
-            Ok(msg) => {
-                let item = msg.to_enum();
-                if let packed::SyncMessageUnionReader::SendBlock(ref reader) = item {
-                    if reader.has_extra_fields() || reader.block().count_extra_fields() > 1 {
-                        info!(
-                            "A malformed message from peer {}: \
-                             excessive fields detected in SendBlock",
-                            peer_index
-                        );
-                        nc.ban_peer(
-                            peer_index,
-                            BAD_MESSAGE_BAN_TIME,
-                            String::from(
-                                "send us a malformed message: \
-                                 too many fields in SendBlock",
-                            ),
-                        );
-                        return;
-                    } else {
-                        item
-                    }
-                } else {
-                    match packed::SyncMessageReader::from_slice(&data) {
-                        Ok(msg) => msg.to_enum(),
-                        _ => {
-                            info!(
-                                "A malformed message from peer {}: \
-                                 excessive fields",
-                                peer_index
-                            );
-                            nc.ban_peer(
-                                peer_index,
-                                BAD_MESSAGE_BAN_TIME,
-                                String::from(
-                                    "send us a malformed message: \
-                                     too many fields",
-                                ),
-                            );
-                            return;
-                        }
-                    }
-                }
-            }
-            _ => {
-                info!("A malformed message from peer {}", peer_index);
+        let msg = match packed::SyncMessageReader::from_wire_slice(&data) {
+            Ok(msg) => msg.to_enum(),
+            Err(err) => {
+                info!("A malformed message from peer {}: {}", peer_index, err);
                 nc.ban_peer(
                     peer_index,
                     BAD_MESSAGE_BAN_TIME,
-                    String::from("send us a malformed message"),
+                    format!("send us a malformed message: {err}"),
                 );
                 return;
             }

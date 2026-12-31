@@ -186,11 +186,8 @@ impl Migrations {
             Some(version_bytes) => {
                 String::from_utf8(version_bytes.to_vec()).expect("version bytes to utf8")
             }
-            None => {
-                // if version is none, but db is not empty
-                // patch 220464f
-                return self.is_non_empty_rdb(db);
-            }
+            // A populated unversioned database uses the synchronous 220464f upgrade.
+            None => return false,
         };
 
         self.migrations

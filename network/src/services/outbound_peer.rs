@@ -247,10 +247,12 @@ impl Future for OutboundPeerService {
         {
             // keep whitelist peer on connected
             self.try_dial_whitelist();
-            // ensure feeler work at any time
-            self.dial_feeler();
-            // keep outbound peer is enough
-            self.try_dial_peers();
+            if !self.network_state.config.whitelist_only {
+                // ensure feeler work at any time
+                self.dial_feeler();
+                // keep outbound peer is enough
+                self.try_dial_peers();
+            }
             // Keep connected nodes up to date in the peer store
             self.update_outbound_connected_ms();
         }
