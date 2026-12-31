@@ -1,6 +1,6 @@
 use crate::util::log_monitor::{monitor_log_until_expected_count, monitor_log_until_expected_show};
 use crate::util::mining::out_ibd_mode;
-use crate::utils::{sleep, wait_until};
+use crate::utils::{find_available_port, sleep, wait_until};
 use crate::{Net, Node, Spec};
 use ckb_logger::info;
 use ckb_network::{SupportProtocols, bytes::Bytes};
@@ -74,12 +74,14 @@ impl Spec for MalformedMessageWithWhitelist {
         );
 
         node0.stop();
+        let p2p_port = find_available_port();
         node0.modify_app_config(|config| {
+            // Avoid rebinding the old P2P port while macOS still has the previous connection in TIME_WAIT.
+            config.network.listen_addresses =
+                vec![format!("/ip4/127.0.0.1/tcp/{p2p_port}").parse().unwrap()];
             config.network.whitelist_peers = vec![net.p2p_address().parse().unwrap()]
         });
         node0.start();
-        // FIXME
-        // currently, we have no idea how to fix autobind_reuse
         sleep(5);
         net.connect(&node0);
 
