@@ -91,7 +91,12 @@ impl Worker {
                 _ = self.exit_signal.cancelled() => {
                     break;
                 }
-                _ = self.command_rx.changed() => {
+                changed = self.command_rx.changed() => {
+                    // Only the manager owns this sender. A detached worker has
+                    // no supervisor left to resume it or request shutdown.
+                    if changed.is_err() {
+                        break;
+                    }
                     self.status = self.command_rx.borrow_and_update().to_owned();
                     self.process_inner().await;
                 }
@@ -108,6 +113,9 @@ impl Worker {
 
     async fn process_inner(&mut self) {
         loop {
+            if self.command_rx.has_changed().is_err() {
+                return;
+            }
             if self.exit_signal.is_cancelled() {
                 info!("Verify worker::process_inner exit_signal is cancelled");
                 return;
@@ -121,14 +129,15 @@ impl Worker {
                 return;
             }
 
-            self.refresh_status();
-            if self.status != ChunkCommand::Resume {
-                return;
-            }
-
-            // pick a entry to run verify
             let entry = {
                 let mut tasks = self.tasks.write().await;
+                // The manager may have stopped or suspended us while we waited for the lock.
+                if self.exit_signal.is_cancelled()
+                    || self.command_rx.has_changed().is_err()
+                    || *self.command_rx.borrow() != ChunkCommand::Resume
+                {
+                    return;
+                }
                 match tasks.pop_front(self.role == WorkerRole::OnlySmallCycleTx) {
                     Some(entry) => entry,
                     None => {
@@ -225,6 +234,17 @@ impl VerifyMgr {
         self.workers[index].0.subscribe()
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_worker_handle(&mut self, index: usize) -> JoinHandle<()> {
+        self.join_handles.as_mut().unwrap()[index].take().unwrap()
+    }
+
+    pub(crate) fn forward_latest_command(&mut self) {
+        // Another send can race with changed(). Mark the version we actually forward as seen.
+        let command = self.command_rx.borrow_and_update().to_owned();
+        self.send_child_command(command);
+    }
+
     fn send_child_command(&mut self, command: ChunkCommand) {
         #[cfg(test)]
         {
@@ -298,8 +318,7 @@ impl VerifyMgr {
                 // A closed controller is not a new command. Keep supervising
                 // workers until the service receives its shutdown signal.
                 Ok(()) = self.command_rx.changed() => {
-                    let command = self.command_rx.borrow().to_owned();
-                    self.send_child_command(command);
+                    self.forward_latest_command();
                 },
                 Some((worker_id, exit)) = worker_exit_rx.recv() => {
                     self.join_worker(worker_id).await;

@@ -519,6 +519,82 @@ async fn assert_manager_idle(mut run: std::pin::Pin<&mut impl Future<Output = ()
 }
 
 #[tokio::test]
+async fn worker_keeps_queued_transaction_when_manager_drops_during_lock_wait() {
+    let service = service();
+    let queue = Arc::clone(&service.verify_queue);
+    let tx = build_tx(vec![], 1);
+    let id = tx.proposal_short_id();
+    queue.write().await.add_tx(tx, false, None).unwrap();
+    let guard = queue.read().await;
+    let (commands, receiver) = watch::channel(ChunkCommand::Resume);
+    let mut manager = VerifyMgr::new(service, receiver, CancellationToken::new());
+    commands.send(ChunkCommand::Resume).unwrap();
+    {
+        let mut run = std::pin::pin!(manager.run());
+        assert!(futures_util::poll!(&mut run).is_pending());
+    }
+    // Tokio's fair lock refuses new readers once the worker is waiting to write.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while queue.try_read().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let worker = manager.take_worker_handle(0);
+    drop(manager);
+    drop(guard);
+    tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(queue.read().await.contains_key(&id));
+}
+
+#[tokio::test]
+async fn worker_exits_when_manager_is_dropped_without_shutdown() {
+    for status in [ChunkCommand::Resume, ChunkCommand::Suspend] {
+        let (commands, receiver) = watch::channel(ChunkCommand::Resume);
+        let stop = CancellationToken::new();
+        let mut manager = VerifyMgr::new(service(), receiver, stop.clone());
+        commands.send(status).unwrap();
+        {
+            let mut run = std::pin::pin!(manager.run());
+            assert!(futures_util::poll!(&mut run).is_pending());
+        }
+        let worker = manager.take_worker_handle(0);
+        drop(manager);
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+            .await
+            .expect("worker remained alive after losing its manager")
+            .expect("worker panicked");
+        assert!(!stop.is_cancelled());
+    }
+}
+
+#[tokio::test]
+async fn controller_update_between_changed_and_read_is_forwarded_once() {
+    let (commands, mut receiver) = watch::channel(ChunkCommand::Resume);
+    commands.send(ChunkCommand::Resume).unwrap();
+    receiver.changed().await.unwrap();
+    commands.send(ChunkCommand::Suspend).unwrap();
+
+    let stop = CancellationToken::new();
+    let mut manager = VerifyMgr::new(service(), receiver, stop.clone());
+    let mut worker = manager.worker_commands(0);
+    manager.forward_latest_command();
+    assert_eq!(*worker.borrow_and_update(), ChunkCommand::Suspend);
+    {
+        let mut run = std::pin::pin!(manager.run());
+        assert_manager_idle(run.as_mut()).await;
+        assert!(!worker.has_changed().unwrap());
+        stop.cancel();
+        run.await;
+    }
+    assert_eq!(manager.command_broadcasts, 2); // Suspend and Stop
+}
+
+#[tokio::test]
 async fn closed_command_channel_does_not_repeat_the_last_worker_command() {
     let (commands, receiver) = watch::channel(ChunkCommand::Resume);
     let stop = CancellationToken::new();
