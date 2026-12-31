@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/nervosnetwork/ckb/compare/ckb-metrics-v1.2.2...ckb-metrics-v1.3.0) - 2026-12-28
+
+### Added
+
+- *(tx-pool)* bound network and dry-run verification CPU time (by @zhangsoledad)
+
+### Changed
+
+- *(test)* move inline unit tests into dedicated modules (by @chenyukang)
+
+### Contributors
+
+- @chenyukang
+- @zhangsoledad
+
 ## [1.2.2](https://github.com/nervosnetwork/ckb/compare/ckb-metrics-v1.2.1...ckb-metrics-v1.2.2) - 2026-07-28
 
 ### Fixed

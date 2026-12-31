@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.2](https://github.com/nervosnetwork/ckb/compare/ckb-indexer-v1.2.1...ckb-indexer-v1.2.2) - 2026-12-28
+
+### Changed
+
+- *(test)* move inline unit tests into dedicated modules (by @chenyukang)
+
+### Fixed
+
+- *(indexer)* prevent prefix search from matching positional key suffix (by @Officeyutong)
+
+### Contributors
+
+- @chenyukang
+- @Officeyutong
+
 ## [1.2.1](https://github.com/nervosnetwork/ckb/compare/ckb-indexer-v1.2.0...ckb-indexer-v1.2.1) - 2026-06-08
 
 ### Changed
