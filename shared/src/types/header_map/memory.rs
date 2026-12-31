@@ -142,46 +142,16 @@ impl MemoryMap {
         }
     }
 
-    /// Returns the entries of `values` that are still in memory with the same content.
-    pub(crate) fn filter_unchanged(&self, values: &[HeaderIndexView]) -> Vec<HeaderIndexView> {
-        let guard = self.0.read();
-        values
-            .iter()
-            .filter(|value| {
-                let (key, inner) = (*value).clone().into();
-                guard.get(&key) == Some(&inner)
-            })
+    pub(crate) fn get(&self, key: &Byte32) -> Option<HeaderIndexView> {
+        self.0
+            .read()
+            .get(key)
             .cloned()
-            .collect()
+            .map(|inner| (key.clone(), inner).into())
     }
 
-    /// Removes the entries that are still equal to `values`. Returns the hashes of the entries
-    /// that were removed or replaced since `values` was taken, these are kept as is.
-    pub(crate) fn remove_batch_if_unchanged(
-        &self,
-        values: &[HeaderIndexView],
-        shrink_to_fit: bool,
-    ) -> Vec<Byte32> {
+    pub(crate) fn shrink_to_fit(&self) {
         let mut guard = self.0.write();
-        let mut keys_count = 0;
-        let mut changed = Vec::new();
-        for value in values {
-            let (key, inner) = value.clone().into();
-            if guard.get(&key) == Some(&inner) {
-                guard.remove(&key);
-                keys_count += 1;
-            } else {
-                changed.push(key);
-            }
-        }
-
-        if let Some(metrics) = ckb_metrics::handle() {
-            metrics.ckb_header_map_memory_count.sub(keys_count)
-        }
-
-        if shrink_to_fit {
-            shrink_to_fit!(guard, SHRINK_THRESHOLD);
-        }
-        changed
+        shrink_to_fit!(guard, SHRINK_THRESHOLD);
     }
 }

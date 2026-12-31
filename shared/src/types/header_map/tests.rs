@@ -89,7 +89,7 @@ fn run_hook(hook: &Hook) {
 
 struct PausableBackend {
     inner: SledBackend,
-    after_insert_batch: Hook,
+    after_insert: Hook,
     before_len: Hook,
     before_contains: Hook,
     after_backend_miss: Hook,
@@ -102,7 +102,7 @@ impl KeyValueBackend for PausableBackend {
     {
         Self {
             inner: SledBackend::new(tmpdir),
-            after_insert_batch: Mutex::new(None),
+            after_insert: Mutex::new(None),
             before_len: Mutex::new(None),
             before_contains: Mutex::new(None),
             after_backend_miss: Mutex::new(None),
@@ -132,12 +132,9 @@ impl KeyValueBackend for PausableBackend {
     }
 
     fn insert(&self, value: &HeaderIndexView) -> Option<()> {
-        self.inner.insert(value)
-    }
-
-    fn insert_batch(&self, values: &[HeaderIndexView]) {
-        self.inner.insert_batch(values);
-        run_hook(&self.after_insert_batch);
+        let previous = self.inner.insert(value);
+        run_hook(&self.after_insert);
+        previous
     }
 
     fn remove(&self, key: &Byte32) -> Option<HeaderIndexView> {
@@ -171,7 +168,7 @@ fn removed_entry_is_not_visible_during_eviction() {
     let resume = Arc::new(Barrier::new(2));
     {
         let (written, resume) = (Arc::clone(&written), Arc::clone(&resume));
-        *kernel.backend.after_insert_batch.lock() = Some(Box::new(move || {
+        *kernel.backend.after_insert.lock() = Some(Box::new(move || {
             written.wait();
             resume.wait();
         }));
@@ -220,7 +217,7 @@ fn promote_after_memory_miss(
     let pending = Arc::clone(&deferred);
     *before_probe.lock() = Some(Box::new(move || {
         let kernel = Weak::upgrade(&promoter).unwrap();
-        let can_promote = kernel.can_promote();
+        let can_promote = kernel.can_promote(&promoted);
         let promote = move || assert!(kernel.get(&promoted).is_some());
         if can_promote {
             promote();

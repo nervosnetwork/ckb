@@ -18,7 +18,6 @@ pub(crate) trait KeyValueBackend {
     fn contains_key(&self, key: &Byte32) -> bool;
     fn get(&self, key: &Byte32) -> Option<HeaderIndexView>;
     fn insert(&self, value: &HeaderIndexView) -> Option<()>;
-    fn insert_batch(&self, values: &[HeaderIndexView]);
     fn remove(&self, key: &Byte32) -> Option<HeaderIndexView>;
     fn remove_no_return(&self, key: &Byte32);
 }

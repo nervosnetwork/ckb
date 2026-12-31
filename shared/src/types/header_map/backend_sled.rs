@@ -11,6 +11,8 @@ pub(crate) struct SledBackend {
     count: AtomicUsize,
     db: Db,
     _tmpdir: TempDir,
+    #[cfg(test)]
+    pub(super) after_take: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl KeyValueBackend for SledBackend {
@@ -38,6 +40,8 @@ impl KeyValueBackend for SledBackend {
 
         Self {
             db,
+            #[cfg(test)]
+            after_take: None,
             _tmpdir: tmpdir,
             count: AtomicUsize::new(0),
         }
@@ -72,21 +76,6 @@ impl KeyValueBackend for SledBackend {
         last_value.map(|_| ())
     }
 
-    fn insert_batch(&self, values: &[HeaderIndexView]) {
-        let mut count = 0;
-        for value in values {
-            let key = value.hash();
-            let last_value = self
-                .db
-                .insert(key.as_slice(), value.to_vec())
-                .expect("failed to insert item to sled");
-            if last_value.is_none() {
-                count += 1;
-            }
-        }
-        self.count.fetch_add(count, Ordering::SeqCst);
-    }
-
     fn remove(&self, key: &Byte32) -> Option<HeaderIndexView> {
         let old_value = self
             .db
@@ -95,6 +84,10 @@ impl KeyValueBackend for SledBackend {
 
         old_value.map(|slice| {
             self.count.fetch_sub(1, Ordering::SeqCst);
+            #[cfg(test)]
+            if let Some(after_take) = &self.after_take {
+                after_take();
+            }
             HeaderIndexView::from_slice_should_be_ok(key.as_slice(), &slice)
         })
     }
