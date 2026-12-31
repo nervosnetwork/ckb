@@ -2332,12 +2332,9 @@ impl ActiveChain {
         peer: PeerIndex,
         block_number_and_hash: BlockNumberAndHash,
     ) {
-        self.send_getheaders_to_peer_with_kind(
-            nc,
-            peer,
-            block_number_and_hash,
-            GetHeadersRequestKind::Regular,
-        );
+        if self.reserve_getheaders(peer, block_number_and_hash.hash(), Instant::now) {
+            self.send_reserved_getheaders(nc, peer, block_number_and_hash);
+        }
     }
 
     // A compact block with a missing median-time ancestor is discarded before it can be retried.
@@ -2348,35 +2345,52 @@ impl ActiveChain {
         peer: PeerIndex,
         block_number_and_hash: BlockNumberAndHash,
     ) {
-        self.send_getheaders_to_peer_with_kind(
-            nc,
+        if self.reserve_getheaders_with_kind(
             peer,
-            block_number_and_hash,
+            block_number_and_hash.hash(),
             GetHeadersRequestKind::MissingAncestor,
-        );
+            Instant::now,
+        ) {
+            self.send_reserved_getheaders(nc, peer, block_number_and_hash);
+        }
     }
 
-    fn send_getheaders_to_peer_with_kind(
+    pub(crate) fn reserve_getheaders(
         &self,
-        nc: &Arc<dyn CKBProtocolContext + Sync>,
         peer: PeerIndex,
-        block_number_and_hash: BlockNumberAndHash,
+        hash: Byte32,
+        now: impl FnOnce() -> Instant,
+    ) -> bool {
+        self.reserve_getheaders_with_kind(peer, hash, GetHeadersRequestKind::Regular, now)
+    }
+
+    fn reserve_getheaders_with_kind(
+        &self,
+        peer: PeerIndex,
+        hash: Byte32,
         kind: GetHeadersRequestKind,
-    ) {
-        let key = (peer, block_number_and_hash.hash(), kind);
+        now: impl FnOnce() -> Instant,
+    ) -> bool {
+        let key = (peer, hash, kind);
         let recorded = {
-            let mut pending_get_headers = self.state().pending_get_headers.write();
-            let now = Instant::now();
-            Self::try_record_pending_getheaders_request(&mut pending_get_headers, key, now)
+            let mut pending = self.state().pending_get_headers.write();
+            Self::try_record_pending_getheaders_request(&mut pending, key, now())
         };
         if !recorded {
             debug!(
                 "Last get_headers request to peer {} is less than {:?}; Ignore it.",
                 peer, GET_HEADERS_TIMEOUT,
             );
-            return;
         }
+        recorded
+    }
 
+    pub(crate) fn send_reserved_getheaders(
+        &self,
+        nc: &Arc<dyn CKBProtocolContext + Sync>,
+        peer: PeerIndex,
+        block_number_and_hash: BlockNumberAndHash,
+    ) {
         debug!(
             "send_getheaders_to_peer peer={}, hash={}",
             peer,
