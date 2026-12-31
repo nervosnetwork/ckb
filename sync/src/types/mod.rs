@@ -1719,6 +1719,15 @@ impl SyncState {
     /// Forget a tx whose body was discarded as malformed and ask the other announcers for it again.
     pub fn refetch_tx(&self, hash: &Byte32) {
         self.remove_from_known_txs(hash);
+        self.requeue_tx_from_fallbacks(hash, &mut self.unknown_tx_hashes.lock());
+    }
+
+    /// Restore other announcers while the caller still owns the request queue.
+    pub(crate) fn requeue_tx_from_fallbacks(
+        &self,
+        hash: &Byte32,
+        unknown_tx_hashes: &mut KeyedPriorityQueue<Byte32, UnknownTxHashPriority>,
+    ) {
         let Some(peers) = self.tx_fallback_peers.lock().pop(hash) else {
             return;
         };
@@ -1735,7 +1744,6 @@ impl SyncState {
         if eligible.is_empty() {
             return;
         }
-        let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
         let now = Instant::now();
         match unknown_tx_hashes.entry(hash.clone()) {
             keyed_priority_queue::Entry::Occupied(entry) => {

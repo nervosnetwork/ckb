@@ -73,12 +73,11 @@ impl<'a> TransactionsProcess<'a> {
         // matched entries to owned `TransactionView`s after releasing them.
         let unique = dedup_transactions(self.message.transactions());
 
-        let mut fallback_peers = Vec::new();
         let matched: Vec<_> = {
             // ignore the tx if it's already known or it has never been requested before
+            let unknown_tx_hashes = shared_state.unknown_tx_hashes();
             let mut tx_filter = shared_state.tx_filter();
             tx_filter.remove_expired();
-            let unknown_tx_hashes = shared_state.unknown_tx_hashes();
 
             unique
                 .into_iter()
@@ -88,7 +87,6 @@ impl<'a> TransactionsProcess<'a> {
                     }
                     match unknown_tx_hashes.get_priority(&tx_hash) {
                         Some(priority) if priority.requesting_peer() == Some(self.peer) => {
-                            fallback_peers.push((tx_hash, priority.fallback_peers()));
                             Some((tx_reader, cycles))
                         }
                         _ => None,
@@ -125,25 +123,62 @@ impl<'a> TransactionsProcess<'a> {
             return Status::ok();
         }
 
-        shared_state.mark_as_known_txs(txs.iter().chain(rejected.iter()).map(|(tx, _)| tx.hash()));
-        for (tx_hash, peers) in fallback_peers {
-            shared_state.add_tx_fallback_peers(tx_hash, peers);
-        }
-        for (tx, _) in rejected {
-            shared_state.reject_tx_variant(tx.hash(), tx.witness_hash(), self.peer);
-        }
-        if txs.is_empty() {
-            return Status::ok();
-        }
-
-        let tx_pool = self.relayer.shared.shared().tx_pool_controller();
-        if let Err((unsent, e)) = tx_pool.submit_remote_txs(txs, self.peer) {
-            for (tx, _) in unsent {
-                shared_state.refetch_tx(&tx.hash());
-            }
-            error!("submit_tx error {}", e);
-        }
-
+        self.submit_requested(txs, rejected);
         Status::ok()
+    }
+
+    pub(super) fn submit_requested(
+        &self,
+        mut txs: Vec<(TransactionView, Cycle)>,
+        mut rejected: Vec<(TransactionView, Cycle)>,
+    ) {
+        let state = self.relayer.shared().state();
+        let mut pending = state.unknown_tx_hashes();
+        let mut known = state.tx_filter();
+        // Ownership may have changed while the bodies were being decoded.
+        let mut claim = |(tx, _): &(TransactionView, Cycle)| {
+            let hash = tx.hash();
+            if known.contains(&hash)
+                || pending
+                    .get_priority(&hash)
+                    .and_then(|p| p.requesting_peer())
+                    != Some(self.peer)
+            {
+                return false;
+            }
+            let priority = pending.remove(&hash).expect("checked request owner");
+            state.add_tx_fallback_peers(hash, priority.fallback_peers());
+            true
+        };
+        txs.retain(&mut claim);
+        rejected.retain(claim);
+        for (tx, _) in &rejected {
+            known.insert(tx.hash());
+        }
+
+        // try_send is non-blocking. Keep both locks until admission is reflected
+        // in the filter so an immediate pool rejection cannot be overwritten.
+        if !txs.is_empty() {
+            let hashes: Vec<_> = txs.iter().map(|(tx, _)| tx.hash()).collect();
+            let pool = self.relayer.shared.shared().tx_pool_controller();
+            match pool.submit_remote_txs(txs, self.peer) {
+                Ok(()) => {
+                    for hash in hashes {
+                        known.insert(hash);
+                    }
+                }
+                Err((unsent, err)) => {
+                    for (tx, _) in unsent {
+                        state.requeue_tx_from_fallbacks(&tx.hash(), &mut pending);
+                    }
+                    error!("submit_tx error {}", err);
+                }
+            }
+        }
+        drop(known);
+        drop(pending);
+        for (tx, _) in rejected {
+            state.reject_tx_variant(tx.hash(), tx.witness_hash(), self.peer);
+        }
     }
 }

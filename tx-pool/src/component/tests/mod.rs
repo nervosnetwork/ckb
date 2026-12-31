@@ -1,5 +1,5 @@
 mod admission;
-mod chunk;
+pub(crate) mod chunk;
 mod entry;
 mod estimate;
 mod eviction;
@@ -16,4 +16,4 @@ mod score_key;
 mod totals;
 mod transaction_hash;
 mod tx_selector;
-mod util;
+pub(crate) mod util;

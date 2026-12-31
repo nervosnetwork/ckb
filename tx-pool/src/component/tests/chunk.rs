@@ -467,7 +467,7 @@ fn network(consensus: &Consensus) -> ckb_network::NetworkController {
     .expect("start test network service")
 }
 
-pub(super) fn service() -> TxPoolService {
+pub(crate) fn service() -> TxPoolService {
     service_with_relay_receiver().0
 }
 
