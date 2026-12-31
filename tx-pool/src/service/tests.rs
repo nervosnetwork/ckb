@@ -28,10 +28,14 @@ async fn assert_fast_error<T>(future: impl Future<Output = Result<T, AnyError>>,
 #[tokio::test]
 async fn async_network_controller_calls_fail_fast_when_channel_is_full() {
     let (controller, receiver) = controller_with_receiver();
-    controller.notify_txs(Vec::new()).unwrap();
+    controller.notify_local_txs(Vec::new()).unwrap();
     assert_eq!(receiver.capacity(), 0);
     let full = "no available capacity";
-    assert_fast_error(controller.notify_txs_async(Vec::new()), full).await;
+    assert_fast_error(
+        controller.notify_remote_txs_async(Vec::new(), 1.into()),
+        full,
+    )
+    .await;
     assert_fast_error(controller.fresh_proposals_filter(Vec::new()), full).await;
     assert_fast_error(controller.fetch_txs(HashSet::new()), full).await;
     assert_fast_error(controller.fetch_txs_with_cycles(HashSet::new()), full).await;
@@ -87,5 +91,11 @@ async fn cancelled_receipt_does_not_cancel_service_processing() {
     drop(receipt);
     let service = service();
     process(service.clone(), receiver.try_recv().unwrap()).await;
-    assert!(service.verify_queue_contains(&tx).await);
+    assert!(
+        service
+            .verify_queue
+            .read()
+            .await
+            .contains_key(&tx.proposal_short_id())
+    );
 }

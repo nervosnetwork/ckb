@@ -45,9 +45,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{cmp, fmt, iter};
 
+#[cfg(test)]
+mod tests;
+
+const PENDING_COMPACT_BYTES: usize = 64 * 1024 * 1024;
+const PENDING_COMPACT_BYTES_PER_PEER: usize = PENDING_COMPACT_BYTES / 8;
 const GET_HEADERS_CACHE_SIZE: usize = 10000;
+
+/// Upper bound on the number of parent headers walked when locating the common
+/// ancestor from a stored side-chain locator entry. Without a budget, a peer
+/// that has built a deep side chain can make every GetHeaders request walk it.
+const MAX_LOCATOR_WALK_STEPS: usize = 10_000;
 // TODO: Need discussed
 const GET_HEADERS_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum GetHeadersRequestKind {
+    Regular,
+    MissingAncestor,
+}
+
 const FILTER_SIZE: usize = 50000;
 // 2 ** 13 < 6 * 1800 < 2 ** 14
 const ONE_DAY_BLOCK_NUMBER: u64 = 8192;
@@ -977,15 +994,63 @@ impl Peers {
     }
 }
 
-// <CompactBlockHash, (CompactBlock, <PeerIndex, (Vec<TransactionsIndex>, Vec<UnclesIndex>)>, timestamp)>
-pub(crate) type PendingCompactBlockMap = HashMap<
-    Byte32,
-    (
-        packed::CompactBlock,
-        HashMap<PeerIndex, (Vec<u32>, Vec<u32>)>,
-        u64,
-    ),
->;
+/// The pending compact block and requested missing indexes recorded for one peer.
+///
+/// The compact block is stored per peer because different peers may announce
+/// different layouts (short-ids and prefilled transactions) for the same block
+/// hash. The recorded indexes are only meaningful for the layout that produced
+/// them, so keep them together with that layout.
+pub(crate) struct PendingCompactBlock {
+    pub(crate) requested_at: u64,
+    pub(crate) compact_block: packed::CompactBlock,
+    pub(crate) missing_transactions: Box<[u32]>,
+    pub(crate) missing_uncles: Box<[u32]>,
+    bytes: usize,
+    _bytes: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl PendingCompactBlock {
+    fn estimated_bytes(compact_block: &packed::CompactBlock) -> usize {
+        // Retries can request every short ID and uncle. Charge each layout once
+        // for those indexes, and release the reservation when the record drops.
+        let indexes =
+            compact_block.as_reader().short_ids().len() + compact_block.as_reader().uncles().len();
+        compact_block.as_slice().len() + size_of::<Self>() + indexes * size_of::<u32>()
+    }
+
+    fn try_new(
+        budget: &Arc<tokio::sync::Semaphore>,
+        compact_block: packed::CompactBlock,
+        missing_transactions: Vec<u32>,
+        missing_uncles: Vec<u32>,
+    ) -> Option<Self> {
+        let bytes = Self::estimated_bytes(&compact_block);
+        let permit = Arc::clone(budget)
+            .try_acquire_many_owned(bytes.try_into().ok()?)
+            .ok()?;
+        Some(Self {
+            requested_at: unix_time_as_millis(),
+            compact_block,
+            missing_transactions: missing_transactions.into_boxed_slice(),
+            missing_uncles: missing_uncles.into_boxed_slice(),
+            bytes,
+            _bytes: permit,
+        })
+    }
+
+    pub(crate) fn request(&self, block_hash: Byte32) -> packed::RelayMessage {
+        let request = packed::GetBlockTransactions::new_builder()
+            .block_hash(block_hash)
+            .indexes(&*self.missing_transactions)
+            .uncle_indexes(&*self.missing_uncles)
+            .build();
+        packed::RelayMessage::new_builder().set(request).build()
+    }
+}
+
+// <CompactBlockHash, (<PeerIndex, PendingCompactBlock>, timestamp)>
+pub(crate) type PendingCompactBlockMap =
+    HashMap<Byte32, (HashMap<PeerIndex, Arc<PendingCompactBlock>>, u64)>;
 
 /// Sync state shared between sync and relayer protocol
 #[derive(Clone)]
@@ -1018,8 +1083,11 @@ impl SyncShared {
             shared_best_header,
             tx_filter: Mutex::new(TtlFilter::default()),
             unknown_tx_hashes: Mutex::new(KeyedPriorityQueue::new()),
+            tx_fallback_peers: Mutex::new(LruCache::new(MAX_UNKNOWN_TX_HASHES_SIZE)),
+            rejected_tx_variants: Mutex::new(LruCache::new(MAX_REJECTED_TX_VARIANTS_HASHES)),
             peers: Peers::default(),
             pending_get_block_proposals: DashMap::new(),
+            pending_compact_bytes: Arc::new(tokio::sync::Semaphore::new(PENDING_COMPACT_BYTES)),
             pending_compact_blocks: tokio::sync::Mutex::new(HashMap::default()),
             inflight_proposals: DashMap::new(),
             inflight_blocks: RwLock::new(InflightBlocks::default()),
@@ -1073,6 +1141,55 @@ impl SyncShared {
         chain.blocking_process_block(block)
     }
 
+    pub(crate) async fn track_pending_compact_block(
+        &self,
+        hash: &Byte32,
+        peer: PeerIndex,
+        compact_block: packed::CompactBlock,
+        missing_transactions: Vec<u32>,
+        missing_uncles: Vec<u32>,
+    ) -> Option<packed::RelayMessage> {
+        let mut pending = self.state.pending_compact_blocks().await;
+        // Full-block sync may have received this block during reconstruction.
+        if !self.needs_block_body(hash)
+            || pending
+                .get(hash)
+                .is_some_and(|(peers, _)| peers.contains_key(&peer))
+        {
+            return None;
+        }
+        let peer_bytes: usize = pending
+            .values()
+            .filter_map(|(peers, _)| peers.get(&peer))
+            .map(|record| record.bytes)
+            .sum();
+        if peer_bytes.saturating_add(PendingCompactBlock::estimated_bytes(&compact_block))
+            > PENDING_COMPACT_BYTES_PER_PEER
+        {
+            return None;
+        }
+        let record = PendingCompactBlock::try_new(
+            &self.state.pending_compact_bytes,
+            compact_block,
+            missing_transactions,
+            missing_uncles,
+        )?;
+        let request = record.request(hash.clone());
+        pending
+            .entry(hash.clone())
+            .or_insert_with(|| (HashMap::default(), record.requested_at))
+            .0
+            .insert(peer, Arc::new(record));
+        Some(request)
+    }
+
+    pub(crate) fn needs_block_body(&self, hash: &Byte32) -> bool {
+        matches!(
+            self.shared.get_block_status(hash),
+            BlockStatus::UNKNOWN | BlockStatus::HEADER_VALID
+        )
+    }
+
     pub(crate) fn accept_remote_block(&self, chain: &ChainController, remote_block: RemoteBlock) {
         {
             let entry = self
@@ -1092,16 +1209,19 @@ impl SyncShared {
     // Update the block_status_map
     // Update the shared_best_header if need
     // Update the peer's best_known_header
-    pub fn insert_valid_header(&self, peer: PeerIndex, header: &core::HeaderView) {
+    //
+    // Returns `None` when the parent header is no longer available. That can
+    // happen when a concurrent orphan cleanup removes the parent view between
+    // header verification and insertion, so callers should treat it as a
+    // recoverable condition instead of panicking.
+    #[must_use]
+    pub fn insert_valid_header(&self, peer: PeerIndex, header: &core::HeaderView) -> Option<()> {
         let tip_number = self.active_chain().tip_number();
         let store_first = tip_number >= header.number();
         // We don't use header#parent_hash clone here because it will hold the arc counter of the SendHeaders message
         // which will cause the 2000 headers to be held in memory for a long time
-        let parent_hash = Byte32::from_slice(header.data().raw().parent_hash().as_slice())
-            .expect("checked slice length");
-        let parent_header_index = self
-            .get_header_index_view(&parent_hash, store_first)
-            .expect("parent should be verified");
+        let parent_hash = Byte32::from_slice(header.data().raw().parent_hash().as_slice()).ok()?;
+        let parent_header_index = self.get_header_index_view(&parent_hash, store_first)?;
         let mut header_view = HeaderIndexView::new(
             header.hash(),
             header.number(),
@@ -1139,6 +1259,7 @@ impl SyncShared {
             );
         }
         self.state.may_set_shared_best_header(header_view);
+        Some(())
     }
 
     pub(crate) fn get_header_index_view(
@@ -1318,6 +1439,19 @@ impl UnknownTxHashPriority {
             None
         }
     }
+
+    pub fn other_peers(&self, exclude: PeerIndex) -> Vec<PeerIndex> {
+        self.peers
+            .iter()
+            .copied()
+            .filter(|&peer| peer != exclude)
+            .collect()
+    }
+
+    /// Peers which announced the tx, except the one being requested
+    pub fn fallback_peers(&self) -> Vec<PeerIndex> {
+        self.peers.iter().skip(1).cloned().collect()
+    }
 }
 
 impl Ord for UnknownTxHashPriority {
@@ -1334,6 +1468,19 @@ impl PartialOrd for UnknownTxHashPriority {
     }
 }
 
+// The number of tx hashes whose rejected witness variants are tracked
+const MAX_REJECTED_TX_VARIANTS_HASHES: usize = 4096;
+// After this many peers sent rejected witness variants of a tx hash, the hash stays known and is
+// not requested again until it expires from the known filter.
+const MAX_REJECTED_TX_VARIANTS_PER_HASH: usize = 8;
+
+/// Witness variants of a tx hash that were rejected, and the peers which sent them
+#[derive(Default)]
+struct RejectedTxVariants {
+    witness_hashes: Vec<Byte32>,
+    peers: Vec<PeerIndex>,
+}
+
 pub struct SyncState {
     /* Status irrelevant to peers */
     shared_best_header: RwLock<HeaderIndexView>,
@@ -1341,13 +1488,22 @@ pub struct SyncState {
 
     // The priority is ordering by timestamp (reversed), means do not ask the tx before this timestamp (timeout).
     unknown_tx_hashes: Mutex<KeyedPriorityQueue<Byte32, UnknownTxHashPriority>>,
+    // Remote tx bodies under verification in the tx-pool, with the other peers that announced them.
+    // Used to refetch a tx whose body was discarded as malformed. Announcements that arrive while
+    // the body is verified are recorded too, because `tx_filter` already ignores them.
+    tx_fallback_peers: Mutex<LruCache<Byte32, Vec<PeerIndex>>>,
+    // Witness variants of a tx hash rejected for a witness dependent reason, such as a fee rate
+    // too low for the size of their witnesses, with the peers which sent them. Other announcers
+    // are asked for the tx again, but neither these peers nor these variants are processed again.
+    rejected_tx_variants: Mutex<LruCache<Byte32, RejectedTxVariants>>,
 
     /* Status relevant to peers */
     peers: Peers,
 
     /* Cached items which we had received but not completely process */
     pending_get_block_proposals: DashMap<packed::ProposalShortId, HashSet<PeerIndex>>,
-    pending_get_headers: RwLock<LruCache<(PeerIndex, Byte32), Instant>>,
+    pending_get_headers: RwLock<LruCache<(PeerIndex, Byte32, GetHeadersRequestKind), Instant>>,
+    pending_compact_bytes: Arc<tokio::sync::Semaphore>,
     pending_compact_blocks: tokio::sync::Mutex<PendingCompactBlockMap>,
 
     /* In-flight items for which we request to peers, but not got the responses yet */
@@ -1384,11 +1540,11 @@ impl SyncState {
         pending.is_empty()
             || pending
                 .get(hash)
-                .map(|(_, _, time)| now.saturating_sub(*time) > 2000)
+                .map(|(_, time)| now.saturating_sub(*time) > 2000)
                 .unwrap_or(true)
     }
 
-    pub async fn pending_compact_blocks(
+    pub(crate) async fn pending_compact_blocks(
         &self,
     ) -> tokio::sync::MutexGuard<'_, PendingCompactBlockMap> {
         self.pending_compact_blocks.lock().await
@@ -1408,14 +1564,75 @@ impl SyncState {
         results
     }
 
+    /// Trim the pending verification results to `limit`, oldest first.
+    ///
+    /// Only the announcements of the trimmed results are dropped, their state changes are still
+    /// applied: otherwise the hash of a discarded tx body would stay known and the tx would not be
+    /// asked for again. Returns the number of dropped announcements.
     pub(crate) fn trim_relay_tx_verify_results(&self, limit: usize) -> usize {
         if self.tx_relay_receiver.len() <= limit {
             return 0;
         }
         let excess = self.tx_relay_receiver.len().saturating_sub(limit);
-        let dropped = self.tx_relay_receiver.try_iter().take(excess).count();
+        let dropped = self
+            .tx_relay_receiver
+            .try_iter()
+            .take(excess)
+            .filter_map(|result| self.apply_relay_tx_verify_result(result))
+            .count();
         self.update_relay_tx_verify_result_queue_size();
         dropped
+    }
+
+    /// Apply the state changes of a tx verification result.
+    ///
+    /// Returns the hash of a verified tx to announce, with the peer it was received from.
+    pub(crate) fn apply_relay_tx_verify_result(
+        &self,
+        result: TxVerificationResult,
+    ) -> Option<(Option<PeerIndex>, Byte32)> {
+        match result {
+            TxVerificationResult::Ok {
+                original_peer,
+                tx_hash,
+            } => {
+                self.remove_tx_fallback_peers(&tx_hash);
+                if original_peer.is_none() {
+                    // submitted through local rpc, it has not been marked as known on receiving
+                    self.mark_as_known_tx(tx_hash.clone());
+                }
+                Some((original_peer, tx_hash))
+            }
+            TxVerificationResult::Reject { tx_hash } => {
+                self.remove_tx_fallback_peers(&tx_hash);
+                self.remove_from_known_txs(&tx_hash);
+                None
+            }
+            TxVerificationResult::Refetch { tx_hash } => {
+                self.refetch_tx(&tx_hash);
+                None
+            }
+            TxVerificationResult::RejectVariant {
+                tx_hash,
+                witness_hash,
+                peer,
+            } => {
+                self.reject_tx_variant(tx_hash, witness_hash, peer);
+                None
+            }
+            TxVerificationResult::UnknownParents { peer, parents } => {
+                let tx_hashes: Vec<_> = {
+                    let mut tx_filter = self.tx_filter();
+                    tx_filter.remove_expired();
+                    parents
+                        .into_iter()
+                        .filter(|tx_hash| !tx_filter.contains(tx_hash))
+                        .collect()
+                };
+                self.add_ask_for_txs(peer, tx_hashes);
+                None
+            }
+        }
     }
 
     fn update_relay_tx_verify_result_queue_size(&self) {
@@ -1477,6 +1694,128 @@ impl SyncState {
         self.tx_filter.lock().remove(hash);
     }
 
+    /// Start tracking a remote tx body under verification, `peers` are its other announcers.
+    pub fn add_tx_fallback_peers(&self, hash: Byte32, peers: Vec<PeerIndex>) {
+        self.tx_fallback_peers.lock().put(hash, peers);
+    }
+
+    /// Record `peer` as an announcer of each tx in `hashes` whose body is under verification.
+    pub fn add_tx_fallback_peer(&self, hashes: impl Iterator<Item = Byte32>, peer: PeerIndex) {
+        let mut tx_fallback_peers = self.tx_fallback_peers.lock();
+        for hash in hashes {
+            if let Some(peers) = tx_fallback_peers.get_mut(&hash)
+                && !peers.contains(&peer)
+            {
+                peers.push(peer);
+            }
+        }
+    }
+
+    /// Stop tracking a tx whose verification finished without discarding its body.
+    pub fn remove_tx_fallback_peers(&self, hash: &Byte32) {
+        self.tx_fallback_peers.lock().pop(hash);
+    }
+
+    /// Forget a tx whose body was discarded as malformed and ask the other announcers for it again.
+    pub fn refetch_tx(&self, hash: &Byte32) {
+        self.remove_from_known_txs(hash);
+        self.requeue_tx_from_fallbacks(hash, &mut self.unknown_tx_hashes.lock());
+    }
+
+    /// Restore other announcers while the caller still owns the request queue.
+    pub(crate) fn requeue_tx_from_fallbacks(
+        &self,
+        hash: &Byte32,
+        unknown_tx_hashes: &mut KeyedPriorityQueue<Byte32, UnknownTxHashPriority>,
+    ) {
+        let Some(peers) = self.tx_fallback_peers.lock().pop(hash) else {
+            return;
+        };
+        let eligible: Vec<PeerIndex> = {
+            let rejected = self.rejected_tx_variants.lock();
+            let rejected_peers = rejected
+                .peek(hash)
+                .map(|variants| variants.peers.as_slice());
+            peers
+                .into_iter()
+                .filter(|peer| !rejected_peers.is_some_and(|list| list.contains(peer)))
+                .collect()
+        };
+        if eligible.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        match unknown_tx_hashes.entry(hash.clone()) {
+            keyed_priority_queue::Entry::Occupied(entry) => {
+                let mut priority = entry.get_priority().clone();
+                for peer in eligible {
+                    if !priority.peers.contains(&peer) {
+                        priority.push_peer(peer);
+                    }
+                }
+                entry.set_priority(priority);
+            }
+            keyed_priority_queue::Entry::Vacant(entry) => {
+                let mut priority = UnknownTxHashPriority {
+                    request_time: now,
+                    peers: Vec::new(),
+                    requested: false,
+                };
+                for peer in eligible {
+                    if !priority.peers.contains(&peer) {
+                        priority.push_peer(peer);
+                    }
+                }
+                entry.set_priority(priority);
+            }
+        }
+    }
+
+    /// The witness variant `witness_hash` of tx `hash` sent by `peer` was rejected for a witness
+    /// dependent reason. Ask the other announcers for the tx again, so that a valid variant is
+    /// not suppressed by `peer`, but do not ask `peer` again or process this variant again.
+    ///
+    /// Once `MAX_REJECTED_TX_VARIANTS_PER_HASH` peers sent rejected variants, the tx hash stays
+    /// known, as for other rejected txs.
+    pub fn reject_tx_variant(&self, hash: Byte32, witness_hash: Byte32, peer: PeerIndex) {
+        let give_up = {
+            let mut rejected_tx_variants = self.rejected_tx_variants.lock();
+            if !rejected_tx_variants.contains(&hash) {
+                rejected_tx_variants.put(hash.clone(), Default::default());
+            }
+            let variants = rejected_tx_variants.get_mut(&hash).expect("inserted above");
+            if !variants.witness_hashes.contains(&witness_hash) {
+                variants.witness_hashes.push(witness_hash);
+            }
+            if !variants.peers.contains(&peer) {
+                variants.peers.push(peer);
+            }
+            variants.peers.len() >= MAX_REJECTED_TX_VARIANTS_PER_HASH
+                || variants.witness_hashes.len() >= MAX_REJECTED_TX_VARIANTS_PER_HASH
+        };
+        if give_up {
+            self.remove_tx_fallback_peers(&hash);
+        } else {
+            self.refetch_tx(&hash);
+        }
+    }
+
+    /// Whether `peer` sent a rejected witness variant of tx `hash`
+    pub fn has_sent_rejected_tx_variant(&self, hash: &Byte32, peer: PeerIndex) -> bool {
+        self.rejected_tx_variants
+            .lock()
+            .peek(hash)
+            .is_some_and(|variants| variants.peers.contains(&peer))
+    }
+
+    /// Whether the witness variant `witness_hash` of tx `hash` was rejected
+    pub fn is_rejected_tx_variant(&self, hash: &Byte32, witness_hash: &Byte32) -> bool {
+        self.rejected_tx_variants
+            .lock()
+            .peek(hash)
+            .is_some_and(|variants| variants.witness_hashes.contains(witness_hash))
+    }
+
     pub fn mark_as_known_txs(&self, hashes: impl Iterator<Item = Byte32>) {
         let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
         let mut tx_filter = self.tx_filter.lock();
@@ -1488,9 +1827,17 @@ impl SyncState {
     }
 
     pub fn pop_ask_for_txs(&self) -> HashMap<PeerIndex, Vec<Byte32>> {
+        self.pop_ask_for_txs_at(Instant::now, || None)
+    }
+
+    pub(crate) fn pop_ask_for_txs_at(
+        &self,
+        clock: impl FnOnce() -> Instant,
+        connected: impl FnOnce() -> Option<HashSet<PeerIndex>>,
+    ) -> HashMap<PeerIndex, Vec<Byte32>> {
         let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
         let mut result: HashMap<PeerIndex, Vec<Byte32>> = HashMap::new();
-        let now = Instant::now();
+        let now = clock();
 
         if !unknown_tx_hashes
             .peek()
@@ -1500,16 +1847,32 @@ impl SyncState {
             return result;
         }
 
+        // Snapshot Relay peers after locking the queue, so a newly enqueued
+        // hash cannot be compared against an older peer snapshot.
+        let connected = connected();
+        let mut requested = Vec::new();
         while let Some((tx_hash, mut priority)) = unknown_tx_hashes.pop() {
             if !priority.should_request(now) {
                 unknown_tx_hashes.push(tx_hash, priority);
                 break;
             }
 
+            if let Some(connected) = &connected {
+                // Keep the previous request target until next_request_peer removes it.
+                let previous_peer = priority.requesting_peer();
+                priority
+                    .peers
+                    .retain(|peer| Some(*peer) == previous_peer || connected.contains(peer));
+            }
             if let Some(peer_index) = priority.next_request_peer() {
                 result.entry(peer_index).or_default().push(tx_hash.clone());
-                unknown_tx_hashes.push(tx_hash, priority);
+                requested.push((tx_hash, priority));
             }
+        }
+        let request_time = Instant::now().max(now);
+        for (tx_hash, mut priority) in requested {
+            priority.request_time = request_time;
+            unknown_tx_hashes.push(tx_hash, priority);
         }
         result
     }
@@ -1807,28 +2170,25 @@ impl ActiveChain {
     }
 
     pub fn get_locator(&self, start: BlockNumberAndHash) -> Vec<Byte32> {
+        let mut base = start.hash();
+        self.build_locator(start.number(), |height| {
+            base = self.get_ancestor(&base, height)?.hash();
+            Some(base.clone())
+        })
+        // If the header-only branch was pruned, restart from a single canonical snapshot.
+        .or_else(|| self.build_locator(self.tip_number(), |height| self.get_block_hash(height)))
+        .unwrap_or_else(|| vec![self.sync_shared.consensus().genesis_hash()])
+    }
+
+    fn build_locator(
+        &self,
+        mut index: BlockNumber,
+        mut hash_at: impl FnMut(BlockNumber) -> Option<Byte32>,
+    ) -> Option<Vec<Byte32>> {
         let mut step = 1;
         let mut locator = Vec::with_capacity(32);
-        let mut index = start.number();
-        let mut base = start.hash();
-
         loop {
-            let header_hash = self
-                .get_ancestor(&base, index)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "index calculated in get_locator: \
-                         start: {:?}, base: {}, step: {}, locators({}): {:?}.",
-                        start,
-                        base,
-                        step,
-                        locator.len(),
-                        locator,
-                    )
-                })
-                .hash();
-            locator.push(header_hash.clone());
-
+            locator.push(hash_at(index)?);
             if locator.len() >= 10 {
                 step <<= 1;
             }
@@ -1844,7 +2204,6 @@ impl ActiveChain {
                 // 52 = 10 + 29 + 13
                 if locator.len() < 52 && index > ONE_DAY_BLOCK_NUMBER {
                     index >>= 1;
-                    base = header_hash;
                     continue;
                 }
                 // always include genesis hash
@@ -1854,9 +2213,8 @@ impl ActiveChain {
                 break;
             }
             index -= step;
-            base = header_hash;
         }
-        locator
+        Some(locator)
     }
 
     pub fn last_common_ancestor(
@@ -1894,47 +2252,68 @@ impl ActiveChain {
         _hash_stop: &Byte32,
         locator: &[Byte32],
     ) -> Option<BlockNumber> {
-        if locator.is_empty() {
-            return None;
-        }
+        self.locate_latest_common_block_with_walk_budget(
+            _hash_stop,
+            locator,
+            MAX_LOCATOR_WALK_STEPS,
+        )
+    }
 
-        let locator_hash = locator.last().expect("empty checked");
+    /// Same as [`Self::locate_latest_common_block`], with an explicit budget for the parent walk
+    /// from a stored side-chain locator entry.
+    pub(crate) fn locate_latest_common_block_with_walk_budget(
+        &self,
+        _hash_stop: &Byte32,
+        locator: &[Byte32],
+        max_walk_steps: usize,
+    ) -> Option<BlockNumber> {
+        let locator_hash = locator.last()?;
         if locator_hash != &self.sync_shared.consensus().genesis_hash() {
             return None;
         }
 
         // iterator are lazy
-        let (index, latest_common) = locator
-            .iter()
-            .enumerate()
-            .map(|(index, hash)| (index, self.snapshot.get_block_number(hash)))
-            .find(|(_index, number)| number.is_some())
-            .expect("locator last checked");
+        let (index, latest_common) = locator.iter().enumerate().find_map(|(index, hash)| {
+            self.snapshot
+                .get_block_number(hash)
+                .map(|number| (index, number))
+        })?;
 
-        if index == 0 || latest_common == Some(0) {
-            return latest_common;
+        if index == 0 || latest_common == 0 {
+            return Some(latest_common);
         }
 
         if let Some(header) = locator
             .get(index - 1)
             .and_then(|hash| self.sync_shared.store().get_block_header(hash))
         {
-            let mut block_hash = header.data().raw().parent_hash();
-            loop {
-                let block_header = match self.sync_shared.store().get_block_header(&block_hash) {
-                    None => break latest_common,
-                    Some(block_header) => block_header,
-                };
-
-                if let Some(block_number) = self.snapshot.get_block_number(&block_hash) {
-                    return Some(block_number);
-                }
-
-                block_hash = block_header.data().raw().parent_hash();
+            if let Some(block_number) =
+                self.walk_parent_headers(&header.data().raw().parent_hash(), max_walk_steps)
+            {
+                return Some(block_number);
             }
+            debug!(
+                "locate_latest_common_block gave up after {} parent steps, fall back to locator entry",
+                max_walk_steps,
+            );
+            Some(latest_common)
         } else {
-            latest_common
+            Some(latest_common)
         }
+    }
+
+    /// Follow parent headers from `block_hash` until a block on the main chain
+    /// is found, or return `None` after `max_steps` hops or a missing header.
+    fn walk_parent_headers(&self, block_hash: &Byte32, max_steps: usize) -> Option<BlockNumber> {
+        let mut block_hash = block_hash.clone();
+        for _ in 0..max_steps {
+            let block_header = self.sync_shared.store().get_block_header(&block_hash)?;
+            if let Some(block_number) = self.snapshot.get_block_number(&block_hash) {
+                return Some(block_number);
+            }
+            block_hash = block_header.data().raw().parent_hash();
+        }
+        None
     }
 
     pub fn get_locator_response(
@@ -1961,7 +2340,38 @@ impl ActiveChain {
         peer: PeerIndex,
         block_number_and_hash: BlockNumberAndHash,
     ) {
-        let key = (peer, block_number_and_hash.hash());
+        self.send_getheaders_to_peer_with_kind(
+            nc,
+            peer,
+            block_number_and_hash,
+            GetHeadersRequestKind::Regular,
+        );
+    }
+
+    // A compact block with a missing median-time ancestor is discarded before it can be retried.
+    // Let it trigger one recovery request even if a regular request for this tip was just sent.
+    pub(crate) fn send_getheaders_to_peer_for_missing_ancestor(
+        &self,
+        nc: &Arc<dyn CKBProtocolContext + Sync>,
+        peer: PeerIndex,
+        block_number_and_hash: BlockNumberAndHash,
+    ) {
+        self.send_getheaders_to_peer_with_kind(
+            nc,
+            peer,
+            block_number_and_hash,
+            GetHeadersRequestKind::MissingAncestor,
+        );
+    }
+
+    fn send_getheaders_to_peer_with_kind(
+        &self,
+        nc: &Arc<dyn CKBProtocolContext + Sync>,
+        peer: PeerIndex,
+        block_number_and_hash: BlockNumberAndHash,
+        kind: GetHeadersRequestKind,
+    ) {
+        let key = (peer, block_number_and_hash.hash(), kind);
         let recorded = {
             let mut pending_get_headers = self.state().pending_get_headers.write();
             let now = Instant::now();
@@ -1992,11 +2402,14 @@ impl ActiveChain {
         });
     }
 
-    pub(crate) fn try_record_pending_getheaders_request(
-        pending_get_headers: &mut LruCache<(PeerIndex, Byte32), Instant>,
-        key: (PeerIndex, Byte32),
+    pub(crate) fn try_record_pending_getheaders_request<K>(
+        pending_get_headers: &mut LruCache<K, Instant>,
+        key: K,
         now: Instant,
-    ) -> bool {
+    ) -> bool
+    where
+        K: std::hash::Hash + Eq,
+    {
         if let Some(last_time) = pending_get_headers.get(&key)
             && last_time
                 .checked_add(GET_HEADERS_TIMEOUT)

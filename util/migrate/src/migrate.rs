@@ -32,6 +32,7 @@ impl Migrate {
         migrations.add_migration(Arc::new(migrations::AddBlockFilterColumnFamily)); // since v0.105.0
         migrations.add_migration(Arc::new(migrations::AddBlockFilterHash)); // since v0.108.0
         migrations.add_migration(Arc::new(migrations::BlockExt2019ToZero::new(hardforks))); // since v0.111.1
+        migrations.add_migration(Arc::new(migrations::RebuildEpochIndex));
 
         Migrate {
             migrations,
@@ -59,7 +60,9 @@ impl Migrate {
 
     /// Check whether database requires expensive migrations.
     pub fn require_expensive(&self, db: &ReadOnlyDB, include_background: bool) -> bool {
-        self.migrations.expensive(db, include_background)
+        // A pending foreground migration runs all earlier migrations synchronously.
+        self.migrations
+            .expensive(db, include_background || !self.can_run_in_background(db))
     }
 
     /// Check whether the pending migrations are all background migrations.

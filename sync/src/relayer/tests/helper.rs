@@ -145,14 +145,6 @@ pub(crate) fn build_chain_with_pool<T>(
     tip: BlockNumber,
     configure_pool: impl FnOnce(ckb_tx_pool::TxPoolServiceBuilder, &Shared) -> T,
 ) -> (ChainServiceScope, Relayer, OutPoint, T) {
-    build_chain_with_builder(tip, SharedBuilder::with_temp_db(), configure_pool)
-}
-
-pub(crate) fn build_chain_with_builder<T>(
-    tip: BlockNumber,
-    builder: SharedBuilder,
-    configure_pool: impl FnOnce(ckb_tx_pool::TxPoolServiceBuilder, &Shared) -> T,
-) -> (ChainServiceScope, Relayer, OutPoint, T) {
     let (always_success_cell, always_success_cell_data, always_success_script) =
         always_success_cell();
     let always_success_tx = TransactionBuilder::default()
@@ -182,7 +174,10 @@ pub(crate) fn build_chain_with_builder<T>(
         let consensus = ConsensusBuilder::new(genesis, epoch_ext)
             .cellbase_maturity(EpochNumberWithFraction::new(0, 0, 1))
             .build();
-        builder.consensus(consensus).build().unwrap()
+        SharedBuilder::with_temp_db()
+            .consensus(consensus)
+            .build()
+            .unwrap()
     };
 
     let pool = configure_pool(pack.take_tx_pool_builder(), &shared);
@@ -324,6 +319,8 @@ pub(crate) struct MockProtocolContext {
     protocol: SupportProtocols,
     sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
     pub(super) relay_peers: Vec<PeerIndex>,
+    banned_peers: Mutex<Vec<(PeerIndex, Duration, String)>>,
+    connected_peers: Mutex<Vec<PeerIndex>>,
 }
 
 impl MockProtocolContext {
@@ -333,6 +330,8 @@ impl MockProtocolContext {
             bans: None,
             sent_messages: Default::default(),
             relay_peers: Vec::new(),
+            banned_peers: Default::default(),
+            connected_peers: Default::default(),
         }
     }
 
@@ -358,6 +357,13 @@ impl MockProtocolContext {
 
     pub(crate) fn sent_messages_len(&self) -> usize {
         self.sent_messages.lock().len()
+    }
+    pub(crate) fn banned_peers_len(&self) -> usize {
+        self.banned_peers.lock().len()
+    }
+
+    pub(crate) fn set_connected_peers(&self, peers: Vec<PeerIndex>) {
+        *self.connected_peers.lock() = peers;
     }
 }
 
@@ -513,7 +519,7 @@ impl CKBProtocolContext for MockProtocolContext {
         unimplemented!();
     }
     fn connected_peers(&self) -> Vec<PeerIndex> {
-        vec![]
+        self.connected_peers.lock().clone()
     }
     fn full_relay_connected_peers(&self) -> Vec<PeerIndex> {
         self.relay_peers.clone()
@@ -522,15 +528,16 @@ impl CKBProtocolContext for MockProtocolContext {
         unimplemented!();
     }
     fn ban_peer(&self, peer: PeerIndex, duration: Duration, reason: String) {
-        let record = BanRecord {
-            peer,
-            duration,
-            reason,
-        };
-        let Some(bans) = &self.bans else {
-            panic!("unexpected ban: {record:?}");
-        };
-        bans.lock().push(record);
+        self.banned_peers
+            .lock()
+            .push((peer, duration, reason.clone()));
+        if let Some(bans) = &self.bans {
+            bans.lock().push(BanRecord {
+                peer,
+                duration,
+                reason,
+            });
+        }
     }
     fn protocol_id(&self) -> ProtocolId {
         self.protocol.protocol_id()
