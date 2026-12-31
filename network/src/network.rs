@@ -293,7 +293,18 @@ impl NetworkState {
         duration: Duration,
         reason: String,
     ) {
-        match self.with_peer_registry_mut(|reg| reg.take_ban_target(session_id)) {
+        // Match accept_peer's lock order so a replacement session cannot be
+        // admitted between removing the old session and clearing its store entry.
+        let target = self.with_peer_store_mut(|store| {
+            let target = self.with_peer_registry_mut(|reg| reg.take_ban_target(session_id));
+            if let BanTarget::Peer(addr) | BanTarget::Feeler(addr) = &target {
+                let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+                store.remove_disconnected_peer(addr);
+                store.ban_addr(addr, duration_ms, reason.clone());
+            }
+            target
+        });
+        match target {
             BanTarget::Whitelisted => {
                 debug!(
                     "Ban session({}) skipped: peer is on the whitelist",
@@ -311,12 +322,6 @@ impl NetworkState {
                     metrics.ckb_network_ban_peer.inc();
                 }
                 let message = format!("Ban for {} seconds, reason: {}", duration.as_secs(), reason);
-                let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-                {
-                    let mut peer_store = self.peer_store.lock();
-                    peer_store.remove_disconnected_peer(&addr);
-                    peer_store.ban_addr(&addr, duration_ms, reason);
-                }
                 if let Err(err) = disconnect_with_message(p2p_control, session_id, message.as_str())
                 {
                     debug!("Disconnect failed {:?}, error: {:?}", session_id, err);
@@ -331,12 +336,6 @@ impl NetworkState {
                 );
                 if let Some(metrics) = ckb_metrics::handle() {
                     metrics.ckb_network_ban_peer.inc();
-                }
-                let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-                {
-                    let mut peer_store = self.peer_store.lock();
-                    peer_store.remove_disconnected_peer(&addr);
-                    peer_store.ban_addr(&addr, duration_ms, reason);
                 }
                 if let Err(err) = disconnect_session(p2p_control, session_id) {
                     debug!("Disconnect failed {:?}, error: {:?}", session_id, err);
@@ -979,6 +978,8 @@ impl ServiceHandle for EventHandler {
                     "SessionClose({}, {})",
                     session_context.id, session_context.address,
                 );
+                // Match the store -> registry lock order used by accept_peer.
+                let mut store = self.network_state.peer_store.lock();
                 let peer_exists = self.network_state.with_peer_registry_mut(|reg| {
                     // should make sure feelers is clean
                     reg.remove_feeler_session(session_context.id);
@@ -989,10 +990,9 @@ impl ServiceHandle for EventHandler {
                         "{} closed. Remove {} from peer_registry",
                         session_context.id, session_context.address,
                     );
-                    self.network_state.with_peer_store_mut(|peer_store| {
-                        peer_store.remove_disconnected_peer(&session_context.address);
-                    });
+                    store.remove_disconnected_peer(&session_context.address);
                 }
+                drop(store);
                 self.network_state
                     .observed_addrs
                     .write()
