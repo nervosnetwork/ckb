@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/nervosnetwork/ckb/compare/ckb-tx-pool-v1.3.1...ckb-tx-pool-v1.4.0) - 2026-12-28
+
+### Added
+
+- *(tx-pool)* bound network and dry-run verification CPU time (by @zhangsoledad)
+
+### Changed
+
+- record why the tx verification cache is not hardfork bound (by @chenyukang)
+
+### Fixed
+
+- *(tx-pool)* handle transaction verification panics (by @mohanson)
+- *(tx-pool)* document replaced-producer admission semantics (by @chenyukang)
+- harden network, relay, tx-pool, and light-client validation paths (by @zhangsoledad)
+- *(relay)* refetch txs after sender ban or rejected witness variants (by @Officeyutong)
+- *(tx-pool)* check time-relative constraints on tip updates and template assembly (by @Officeyutong)
+- close sync, tx-pool, and epoch index gaps (by @zhangsoledad)
+- *(tx-pool)* keep package statistics and admission consistent (by @zhangsoledad)
+- *(tx-pool)* do not let non-proposed ancestors end block template selection early (by @Officeyutong)
+- *(script)* use strict validation mode in tx pool and update ckb-vm to 0.24.16 (by @mohanson)
+- *(tx-pool)* propose the ancestors that still need a proposal (by @chenyukang)
+- *(relay)* attribute malformed BlockProposal txs to the sending peer (by @chenyukang)
+- *(tx-pool)* update total stats after ancestor eviction in `add_entry` (by @Officeyutong)
+
+### Contributors
+
+- @mohanson
+- @chenyukang
+- @zhangsoledad
+- @Officeyutong
+
 ## [1.3.1](https://github.com/nervosnetwork/ckb/compare/ckb-tx-pool-v1.3.0...ckb-tx-pool-v1.3.1) - 2026-09-28
 
 ### Fixed
