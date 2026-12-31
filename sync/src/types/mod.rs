@@ -1,3 +1,6 @@
+mod unknown_tx_hashes;
+
+use self::unknown_tx_hashes::UnknownTxHashes;
 use crate::{
     FAST_INDEX, LOW_INDEX, NORMAL_INDEX, Status, StatusCode, TIME_TRACE_SIZE,
     utils::async_send_message,
@@ -36,7 +39,6 @@ use ckb_types::{
 };
 use ckb_util::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, shrink_to_fit};
 use dashmap::{self, DashMap};
-use keyed_priority_queue::{self, KeyedPriorityQueue};
 use lru::LruCache;
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::hash::Hash;
@@ -1082,7 +1084,7 @@ impl SyncShared {
         let state = SyncState {
             shared_best_header,
             tx_filter: Mutex::new(TtlFilter::default()),
-            unknown_tx_hashes: Mutex::new(KeyedPriorityQueue::new()),
+            unknown_tx_hashes: Mutex::default(),
             tx_fallback_peers: Mutex::new(LruCache::new(MAX_UNKNOWN_TX_HASHES_SIZE)),
             rejected_tx_variants: Mutex::new(LruCache::new(MAX_REJECTED_TX_VARIANTS_HASHES)),
             peers: Peers::default(),
@@ -1487,7 +1489,7 @@ pub struct SyncState {
     tx_filter: Mutex<TtlFilter<Byte32>>,
 
     // The priority is ordering by timestamp (reversed), means do not ask the tx before this timestamp (timeout).
-    unknown_tx_hashes: Mutex<KeyedPriorityQueue<Byte32, UnknownTxHashPriority>>,
+    unknown_tx_hashes: Mutex<UnknownTxHashes>,
     // Remote tx bodies under verification in the tx-pool, with the other peers that announced them.
     // Used to refetch a tx whose body was discarded as malformed. Announcements that arrive while
     // the body is verified are recorded too, because `tx_filter` already ignores them.
@@ -1736,30 +1738,8 @@ impl SyncState {
             return;
         }
         let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
-        let now = Instant::now();
-        match unknown_tx_hashes.entry(hash.clone()) {
-            keyed_priority_queue::Entry::Occupied(entry) => {
-                let mut priority = entry.get_priority().clone();
-                for peer in eligible {
-                    if !priority.peers.contains(&peer) {
-                        priority.push_peer(peer);
-                    }
-                }
-                entry.set_priority(priority);
-            }
-            keyed_priority_queue::Entry::Vacant(entry) => {
-                let mut priority = UnknownTxHashPriority {
-                    request_time: now,
-                    peers: Vec::new(),
-                    requested: false,
-                };
-                for peer in eligible {
-                    if !priority.peers.contains(&peer) {
-                        priority.push_peer(peer);
-                    }
-                }
-                entry.set_priority(priority);
-            }
+        for peer in eligible {
+            unknown_tx_hashes.add_candidate(peer, hash.clone());
         }
     }
 
@@ -1818,6 +1798,10 @@ impl SyncState {
         }
     }
 
+    pub(crate) fn remove_relay_peer(&self, peer: PeerIndex) {
+        self.unknown_tx_hashes.lock().remove_peer(peer);
+    }
+
     pub fn pop_ask_for_txs(&self) -> HashMap<PeerIndex, Vec<Byte32>> {
         self.pop_ask_for_txs_at(Instant::now, || None)
     }
@@ -1828,45 +1812,7 @@ impl SyncState {
         connected: impl FnOnce() -> Option<HashSet<PeerIndex>>,
     ) -> HashMap<PeerIndex, Vec<Byte32>> {
         let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
-        let mut result: HashMap<PeerIndex, Vec<Byte32>> = HashMap::new();
-        let now = clock();
-
-        if !unknown_tx_hashes
-            .peek()
-            .map(|(_, priority)| priority.should_request(now))
-            .unwrap_or_default()
-        {
-            return result;
-        }
-
-        // Snapshot Relay peers after locking the queue, so a newly enqueued
-        // hash cannot be compared against an older peer snapshot.
-        let connected = connected();
-        let mut requested = Vec::new();
-        while let Some((tx_hash, mut priority)) = unknown_tx_hashes.pop() {
-            if !priority.should_request(now) {
-                unknown_tx_hashes.push(tx_hash, priority);
-                break;
-            }
-
-            if let Some(connected) = &connected {
-                // Keep the previous request target until next_request_peer removes it.
-                let previous_peer = priority.requesting_peer();
-                priority
-                    .peers
-                    .retain(|peer| Some(*peer) == previous_peer || connected.contains(peer));
-            }
-            if let Some(peer_index) = priority.next_request_peer() {
-                result.entry(peer_index).or_default().push(tx_hash.clone());
-                requested.push((tx_hash, priority));
-            }
-        }
-        let request_time = Instant::now().max(now);
-        for (tx_hash, mut priority) in requested {
-            priority.request_time = request_time;
-            unknown_tx_hashes.push(tx_hash, priority);
-        }
-        result
+        unknown_tx_hashes.pop_due(clock(), connected)
     }
 
     pub fn add_ask_for_txs(&self, peer_index: PeerIndex, tx_hashes: Vec<Byte32>) -> Status {
@@ -1876,34 +1822,12 @@ impl SyncState {
             .into_iter()
             .take(MAX_UNKNOWN_TX_HASHES_SIZE_PER_PEER)
         {
-            match unknown_tx_hashes.entry(tx_hash) {
-                keyed_priority_queue::Entry::Occupied(entry) => {
-                    let mut priority = entry.get_priority().clone();
-                    if !priority.peers.contains(&peer_index) {
-                        priority.push_peer(peer_index);
-                        entry.set_priority(priority);
-                    }
-                }
-                keyed_priority_queue::Entry::Vacant(entry) => {
-                    entry.set_priority(UnknownTxHashPriority::new(peer_index, Instant::now()))
-                }
-            }
+            unknown_tx_hashes.add_candidate(peer_index, tx_hash);
         }
 
-        // Always enforce per-peer cap on total unknown tx hash registrations,
-        // regardless of the number of unique unknown hashes in the queue.
+        if unknown_tx_hashes.hash_count_for_peer(peer_index) >= MAX_UNKNOWN_TX_HASHES_SIZE_PER_PEER
         {
-            let mut peer_unknown_counter = 0;
-            for (_hash, priority) in unknown_tx_hashes.iter() {
-                for peer in priority.peers.iter() {
-                    if *peer == peer_index {
-                        peer_unknown_counter += 1;
-                    }
-                }
-            }
-            if peer_unknown_counter >= MAX_UNKNOWN_TX_HASHES_SIZE_PER_PEER {
-                return StatusCode::TooManyUnknownTransactions.into();
-            }
+            return StatusCode::TooManyUnknownTransactions.into();
         }
 
         // Check global unique-hash limit after inserting the arrival `tx_hashes`
@@ -1929,9 +1853,9 @@ impl SyncState {
         self.tx_filter.lock()
     }
 
-    pub fn unknown_tx_hashes(
-        &self,
-    ) -> MutexGuard<'_, KeyedPriorityQueue<Byte32, UnknownTxHashPriority>> {
+    /// Read pending requests or remove one together with its peer registrations.
+    /// Use `add_ask_for_txs` to register candidates instead of mutating the raw queue.
+    pub fn unknown_tx_hashes(&self) -> MutexGuard<'_, UnknownTxHashes> {
         self.unknown_tx_hashes.lock()
     }
 

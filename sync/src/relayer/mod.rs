@@ -40,6 +40,7 @@ use ckb_network::{
 use ckb_shared::Shared;
 use ckb_shared::block_status::BlockStatus;
 use ckb_systemtime::unix_time_as_millis;
+use ckb_tx_pool::service::TxVerificationResult;
 use ckb_types::BlockNumberAndHash;
 use ckb_types::{
     core::{self, BlockView},
@@ -656,6 +657,12 @@ impl Relayer {
         let mut selected: HashMap<PeerIndex, Vec<Byte32>> = HashMap::default();
         {
             for tx_verify_result in tx_verify_results {
+                // Verification can finish after the source's Relay session closes.
+                if let TxVerificationResult::UnknownParents { peer, .. } = &tx_verify_result
+                    && !connected_peers.contains(peer)
+                {
+                    continue;
+                }
                 let Some((original_peer, tx_hash)) = self
                     .shared
                     .state()
@@ -885,6 +892,10 @@ impl CKBProtocolHandler for Relayer {
         );
     }
 
+    fn notify_disconnected_when_inactive(&self) -> bool {
+        true
+    }
+
     async fn disconnected(
         &mut self,
         _nc: Arc<dyn CKBProtocolContext + Sync>,
@@ -895,6 +906,7 @@ impl CKBProtocolHandler for Relayer {
             "RelayProtocol.disconnected peer={}",
             peer_index
         );
+        self.shared.state().remove_relay_peer(peer_index);
         self.shared
             .state()
             .pending_compact_blocks()

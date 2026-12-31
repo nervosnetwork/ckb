@@ -306,6 +306,7 @@ pub(crate) struct BanRecord {
 }
 
 pub(crate) struct MockProtocolContext {
+    pub(crate) full_relay_peers: Vec<PeerIndex>,
     bans: Option<Mutex<Vec<BanRecord>>>,
     protocol: SupportProtocols,
     sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
@@ -317,6 +318,7 @@ impl MockProtocolContext {
     pub(crate) fn new(protocol: SupportProtocols) -> Self {
         Self {
             protocol,
+            full_relay_peers: Vec::new(),
             bans: None,
             sent_messages: Default::default(),
             banned_peers: Default::default(),
@@ -511,7 +513,7 @@ impl CKBProtocolContext for MockProtocolContext {
         self.connected_peers.lock().clone()
     }
     fn full_relay_connected_peers(&self) -> Vec<PeerIndex> {
-        vec![]
+        self.full_relay_peers.clone()
     }
     fn report_peer(&self, _peer_index: PeerIndex, _behaviour: Behaviour) {
         unimplemented!();
