@@ -1,8 +1,9 @@
 use super::{
-    Callback, IdentifyProtocol, is_allowed_remote_addr, is_observed_addr_allowed,
-    protocol::IdentifyMessage,
+    Callback, IdentifyProtocol, is_allowed_remote_addr, is_identify_timeout_due,
+    is_observed_addr_allowed, protocol::IdentifyMessage,
 };
 use crate::{SupportProtocols, protocols::MAX_TLS_DOMAIN_LEN};
+use ckb_systemtime::{Duration, Instant};
 use p2p::multiaddr::{Multiaddr, Protocol};
 use std::borrow::Cow;
 
@@ -11,6 +12,61 @@ impl<T: Callback> IdentifyProtocol<T> {
         self.global_ip_only = only;
         self
     }
+}
+
+#[test]
+fn test_identify_timeout_boundary_uses_the_supplied_clock_snapshot() {
+    let connected_at = Instant::now();
+    let timeout = Duration::from_secs(8);
+
+    assert!(!is_identify_timeout_due(
+        false,
+        connected_at,
+        timeout,
+        connected_at + timeout - Duration::from_nanos(1)
+    ));
+    assert!(is_identify_timeout_due(
+        false,
+        connected_at,
+        timeout,
+        connected_at + timeout
+    ));
+    assert!(!is_identify_timeout_due(
+        true,
+        connected_at,
+        timeout,
+        connected_at + timeout
+    ));
+}
+
+#[test]
+fn test_identify_zero_timeout_is_due_immediately_only_for_pending_peers() {
+    let now = Instant::now();
+
+    assert!(is_identify_timeout_due(false, now, Duration::ZERO, now));
+    assert!(!is_identify_timeout_due(true, now, Duration::ZERO, now));
+}
+
+#[test]
+fn test_identify_timeout_is_not_due_before_connection() {
+    let now = Instant::now();
+    let connected_at = now + Duration::from_nanos(1);
+
+    assert!(!is_identify_timeout_due(
+        false,
+        connected_at,
+        Duration::ZERO,
+        now
+    ));
+}
+
+#[test]
+fn test_identify_received_peer_stays_exempt_after_deadline() {
+    let connected_at = Instant::now();
+    let timeout = Duration::from_secs(8);
+    let now = connected_at + timeout + Duration::from_secs(60);
+
+    assert!(!is_identify_timeout_due(true, connected_at, timeout, now));
 }
 
 #[test]

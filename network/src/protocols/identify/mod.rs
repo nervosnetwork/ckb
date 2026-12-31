@@ -31,6 +31,15 @@ const CHECK_TIMEOUT_INTERVAL: u64 = 1;
 const DEFAULT_TIMEOUT: u64 = 8;
 const MAX_ADDRS: usize = 10;
 
+fn is_identify_timeout_due(
+    has_received: bool,
+    connected_at: Instant,
+    timeout: Duration,
+    now: Instant,
+) -> bool {
+    !has_received && (connected_at + timeout) <= now
+}
+
 /// Whether an address that a remote peer says it observed for us may be recorded.
 ///
 /// Observed addresses are mixed into the listen addresses this node advertises (Identify and
@@ -355,8 +364,10 @@ impl<T: Callback> ServiceProtocol for IdentifyProtocol<T> {
     }
 
     async fn notify(&mut self, context: &mut ProtocolContext, _token: u64) {
+        // Check each peer's deadline against the same clock snapshot.
+        let now = Instant::now();
         for (session_id, info) in &self.remote_infos {
-            if !info.has_received && (info.connected_at + info.timeout) <= Instant::now() {
+            if is_identify_timeout_due(info.has_received, info.connected_at, info.timeout, now) {
                 let misbehave_result = self.callback.misbehave(&info.session, Misbehavior::Timeout);
                 if misbehave_result.is_disconnect() {
                     let _ = context.disconnect(*session_id).await;
