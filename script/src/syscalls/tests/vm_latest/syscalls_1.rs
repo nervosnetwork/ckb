@@ -1910,6 +1910,57 @@ fn test_load_code_slice_out_of_bound_error() {
     }
 }
 
+// CONSENSUS-RELEVANT regression pin for sec-report 0431.
+//
+// Since v0.118.0, `load_cell_data_as_code` with `content_size == 0` returns
+// `SLICE_OUT_OF_BOUND` for every script version, even when the cell has data
+// and the offset is in range. This differs from the sibling `load_cell_data`,
+// where `size == 0` means "the rest of the data". That behavior is now the
+// chain's consensus rule, so this test pins it: it runs under both V0 and the
+// latest script version (the file is compiled once per version). Changing the
+// asserted result is a hard-fork-only change.
+#[test]
+fn test_load_code_zero_content_size_slice_out_of_bound() {
+    let mut machine = SCRIPT_VERSION.init_core_machine_without_limit();
+    let addr = 4096;
+    let addr_size = 4096;
+    let data = [2; 32];
+
+    machine.set_register(A0, addr); // addr
+    machine.set_register(A1, addr_size); // size
+    machine.set_register(A2, 0); // content offset (in range: cell has 32 bytes)
+    machine.set_register(A3, 0); // content size == 0
+    machine.set_register(A4, 0); //index
+    machine.set_register(A5, u64::from(Source::Transaction(SourceEntry::CellDep))); //source
+    machine.set_register(A7, LOAD_CELL_DATA_AS_CODE_SYSCALL_NUMBER); // syscall number
+
+    let dep_cell_data = Bytes::from(data.to_vec());
+    let dep_cell = build_cell_meta(10000, dep_cell_data);
+
+    let rtx = Arc::new(ResolvedTransaction {
+        transaction: TransactionBuilder::default().build(),
+        resolved_cell_deps: vec![dep_cell],
+        resolved_inputs: vec![],
+        resolved_dep_groups: vec![],
+    });
+
+    let sg_data = build_sg_data(rtx, vec![], vec![]);
+
+    let vm_context = VmContext::new(&sg_data, &Arc::new(Mutex::new(Vec::new())));
+
+    let mut load_code = LoadCellData::new(&vm_context);
+
+    assert!(machine.memory_mut().store_byte(addr, addr_size, 1).is_ok());
+
+    assert!(load_code.ecall(&mut machine).is_ok());
+    assert_eq!(machine.registers()[A0], u64::from(SLICE_OUT_OF_BOUND));
+
+    // The target memory must be left untouched (no pages mapped).
+    for i in addr..addr + addr_size {
+        assert_eq!(machine.memory_mut().load8(&i), Ok(1));
+    }
+}
+
 #[test]
 fn test_load_code_not_enough_space_error() {
     let mut machine = SCRIPT_VERSION.init_core_machine_without_limit();

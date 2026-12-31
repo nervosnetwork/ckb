@@ -5,11 +5,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::protocols::is_globally_reachable_unicast;
 use ckb_hash::blake2b_256;
 use p2p::{
     multiaddr::{Multiaddr, Protocol},
     secio::PeerId,
-    utils::{is_reachable, socketaddr_to_multiaddr},
+    utils::socketaddr_to_multiaddr,
 };
 use secp256k1::{
     Message, PublicKey,
@@ -51,7 +52,7 @@ pub struct SeedRecord {
 
 impl SeedRecord {
     pub fn check(&self) -> Result<(), SeedRecordError> {
-        if !is_reachable(self.ip) {
+        if !is_globally_reachable_unicast(self.ip) {
             return Err(SeedRecordError::InvalidIp(self.ip));
         }
 

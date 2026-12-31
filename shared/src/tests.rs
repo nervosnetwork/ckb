@@ -1,6 +1,8 @@
 use crate::{HeaderIndex, SharedBuilder};
 use ckb_types::{U256, core::HeaderBuilder, packed::Byte32};
 
+mod migration;
+
 #[test]
 fn unverified_tip_uses_the_verified_snapshot_without_rewriting_the_candidate() {
     let (shared, _package) = SharedBuilder::with_temp_db().build().unwrap();

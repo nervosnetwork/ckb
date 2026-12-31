@@ -30,6 +30,7 @@ use ckb_chain_spec::ChainSpec;
 pub struct Setup {
     pub num_nodes: usize,
     pub retry_failed: usize,
+    pub env: Vec<(&'static str, &'static str)>,
 }
 
 pub trait Spec: Send {
@@ -42,7 +43,8 @@ pub trait Spec: Send {
     }
 
     fn before_run(&self) -> Vec<Node> {
-        let mut nodes = (0..self.setup().num_nodes)
+        let setup = self.setup();
+        let mut nodes = (0..setup.num_nodes)
             .map(|i| {
                 Node::new_with_modifiers(
                     self.name(),
@@ -54,10 +56,11 @@ pub trait Spec: Send {
             .collect::<Vec<_>>();
         if nodes.len() <= 1 {
             if let Some(node) = nodes.first_mut() {
-                node.start();
+                node.start_with_env(&setup.env);
             }
         } else {
-            crate::utils::run_in_spec_scope(nodes.iter_mut(), |node| node.start());
+            let env = &setup.env;
+            crate::utils::run_in_spec_scope(nodes.iter_mut(), |node| node.start_with_env(env));
         }
         nodes
     }
@@ -79,6 +82,7 @@ impl Default for Setup {
         Setup {
             num_nodes: 1,
             retry_failed: 0,
+            env: Vec::new(),
         }
     }
 }
