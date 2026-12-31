@@ -1,3 +1,4 @@
+mod ask_for_txs;
 mod block_proposal_process;
 mod block_transactions_process;
 mod block_transactions_verifier;
@@ -10,3 +11,4 @@ mod get_block_transactions_process;
 mod get_transactions_process;
 pub(crate) mod helper;
 mod reconstruct_block;
+mod transactions_process;

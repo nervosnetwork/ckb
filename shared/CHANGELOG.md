@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0](https://github.com/nervosnetwork/ckb/compare/ckb-shared-v1.1.3...ckb-shared-v1.2.0) - 2026-12-28
+
+### Added
+
+- *(tx-pool)* bound network and dry-run verification CPU time (by @zhangsoledad)
+
+### Fixed
+
+- *(shared)* keep header lookups consistent across cache moves (by @zhangsoledad)
+- close sync, tx-pool, and epoch index gaps (by @zhangsoledad)
+- *(shared)* make HeaderMap backend promotion safe under concurrent access (by @Officeyutong)
+
+### Contributors
+
+- @zhangsoledad
+- @Officeyutong
+
 ## [1.1.3](https://github.com/nervosnetwork/ckb/compare/ckb-shared-v1.1.2...ckb-shared-v1.1.3) - 2026-09-28
 
 ### Fixed

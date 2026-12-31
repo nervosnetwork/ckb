@@ -1,17 +1,22 @@
 use crate::header_verifier::{
     EpochVerifier, HeaderVerifier, NumberVerifier, PowVerifier, TimestampVerifier,
 };
-use crate::{ALLOWED_FUTURE_BLOCKTIME, EpochError, NumberError, PowError, TimestampError};
+use crate::{
+    ALLOWED_FUTURE_BLOCKTIME, EpochError, NumberError, PowError, TimestampError, UnknownParentError,
+};
 use ckb_chain_spec::consensus::Consensus;
 use ckb_error::assert_error_eq;
 use ckb_pow::PowEngine;
 use ckb_systemtime::unix_time_as_millis;
 use ckb_test_chain_utils::{MOCK_MEDIAN_TIME_COUNT, MockMedianTime};
+use ckb_traits::{HeaderFields, HeaderFieldsProvider};
 use ckb_types::{
     core::{EpochNumberWithFraction, HeaderBuilder},
-    packed::Header,
+    packed::{Byte32, Header},
+    prelude::*,
 };
 use ckb_verification_traits::Verifier;
+use std::collections::HashMap;
 
 use super::BuilderBaseOnBlockNumber;
 
@@ -233,4 +238,73 @@ fn test_pow_verifier() {
     let verifier = PowVerifier::new(&header, fake_pow_engine);
 
     assert_error_eq!(verifier.verify().unwrap_err(), PowError::InvalidNonce);
+}
+
+/// A provider that knows a contiguous chain except for one block, which is what the node's header
+/// map looks like after an orphan that a descendant was built on has expired: the descendant is
+/// still known, its ancestor is gone.
+struct MissingAncestor {
+    headers: HashMap<Byte32, HeaderFields>,
+    last: Byte32,
+}
+
+impl MissingAncestor {
+    fn new(count: u64, skip: u64) -> Self {
+        let mut headers = HashMap::new();
+        let mut parent_hash = Byte32::zero();
+        let mut hash = parent_hash.clone();
+        for number in 0..count {
+            let fields = HeaderFields {
+                hash: hash.clone(),
+                number,
+                epoch: EpochNumberWithFraction::new(number, 0, 1000),
+                timestamp: 1000 + number,
+                parent_hash: parent_hash.clone(),
+            };
+            if number != skip {
+                headers.insert(hash.clone(), fields);
+            }
+            parent_hash = hash;
+            let mut raw = [0u8; 32];
+            raw[..8].copy_from_slice(&(number + 1).to_le_bytes());
+            hash = Byte32::from_slice(&raw).expect("32 bytes");
+        }
+        Self {
+            headers,
+            last: parent_hash,
+        }
+    }
+}
+
+impl HeaderFieldsProvider for MissingAncestor {
+    fn get_header_fields(&self, hash: &Byte32) -> Option<HeaderFields> {
+        self.headers.get(hash).map(|fields| HeaderFields {
+            hash: fields.hash.clone(),
+            number: fields.number,
+            epoch: fields.epoch,
+            timestamp: fields.timestamp,
+            parent_hash: fields.parent_hash.clone(),
+        })
+    }
+}
+
+// sec-desk 1798: a header built on the descendant of an expired orphan makes the median-time walk
+// reach a header the node no longer has. The verifier must report an unknown parent (which the
+// sync layer treats as temporarily invalid and retries) instead of panicking the protocol task.
+#[test]
+fn test_timestamp_with_missing_ancestor_is_an_unknown_parent() {
+    let context = MissingAncestor::new(100, 89);
+    let parent_hash = context.last.clone();
+    let header = HeaderBuilder::new_with_number(100)
+        .parent_hash(parent_hash.clone())
+        .timestamp(unix_time_as_millis() + 1)
+        .build();
+    let timestamp_verifier = TimestampVerifier::new(&context, &header, MOCK_MEDIAN_TIME_COUNT);
+
+    assert_error_eq!(
+        timestamp_verifier
+            .verify()
+            .expect_err("a missing ancestor must not be treated as a valid chain"),
+        UnknownParentError { parent_hash },
+    );
 }
