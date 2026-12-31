@@ -346,6 +346,12 @@ impl<'a, 'b, CS: ChainStore + VersionbitsIndexer + 'static> BlockTxsVerifier<'a,
         }
     }
 
+    /// Fetches cache entries for the block's transactions, keyed by witness hash.
+    ///
+    /// A hit skips script execution for that transaction. The entry is not bound to the VM
+    /// version that the current epoch selects, which is deliberate: see
+    /// `ckb_verification::cache::TxVerificationCache` for the reasoning and for the residual
+    /// risk a future semantic-changing hardfork has to handle.
     fn fetched_cache(&self, rtxs: &'a [Arc<ResolvedTransaction>]) -> FetchedTxVerificationCache {
         let (sender, receiver) = oneshot::channel();
         let txs_verify_cache = Arc::clone(self.txs_verify_cache);
@@ -483,7 +489,17 @@ impl<'a> EpochVerifier<'a> {
         let header = self.block.header();
         let actual_epoch_with_fraction = header.epoch();
         let block_number = header.number();
-        let epoch_with_fraction = self.epoch.number_with_fraction(block_number);
+        let epoch_with_fraction = self
+            .epoch
+            .checked_number_with_fraction(block_number)
+            .ok_or_else(|| {
+                ckb_verification::HeaderErrorKind::Epoch.other(format!(
+                    "block {block_number} outside epoch {} (start {}, length {})",
+                    self.epoch.number(),
+                    self.epoch.start_number(),
+                    self.epoch.length()
+                ))
+            })?;
         if actual_epoch_with_fraction != epoch_with_fraction {
             return Err(EpochError::NumberMismatch {
                 expected: epoch_with_fraction.full_value(),

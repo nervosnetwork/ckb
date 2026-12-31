@@ -7,12 +7,13 @@ use p2p::{
     context::{ProtocolContext, ProtocolContextMutRef, SessionContext},
     multiaddr::Multiaddr,
     traits::ServiceProtocol,
-    utils::{is_reachable, multiaddr_to_socketaddr},
 };
 use rand::seq::SliceRandom;
 
+use super::is_allowed_remote_addr;
+
 pub use self::{
-    addr::{AddressManager, MisbehaveResult, Misbehavior},
+    addr::{AddressManager, MisbehaveResult, Misbehavior, RegisterResult},
     protocol::{DiscoveryMessage, Node, Nodes},
     state::SessionState,
 };
@@ -73,12 +74,24 @@ impl<M: AddressManager + Send + Sync> ServiceProtocol for DiscoveryProtocol<M> {
             session, version
         );
 
-        if self
+        match self
             .addr_mgr
             .register(session.id, context.proto_id, version)
         {
-            self.sessions
-                .insert(session.id, SessionState::new(context, &self.addr_mgr).await);
+            RegisterResult::Registered => {
+                self.sessions
+                    .insert(session.id, SessionState::new(context, &self.addr_mgr).await);
+            }
+            RegisterResult::Anchor => {}
+            RegisterResult::Unregistered => {
+                debug!(
+                    "DiscoveryProtocol disconnect unregistered session: {:?}",
+                    session.id
+                );
+                if context.disconnect(session.id).await.is_err() {
+                    debug!("Disconnect {:?} msg failed to send", session.id);
+                }
+            }
         }
     }
 
@@ -91,6 +104,9 @@ impl<M: AddressManager + Send + Sync> ServiceProtocol for DiscoveryProtocol<M> {
 
     async fn received(&mut self, context: ProtocolContextMutRef<'_>, data: bytes::Bytes) {
         let session = context.session;
+        if !self.sessions.contains_key(&session.id) || !self.addr_mgr.is_registered(session.id) {
+            return;
+        }
         trace!("[received message]: length={}", data.len());
 
         let mgr = &mut self.addr_mgr;
@@ -324,18 +340,23 @@ pub struct DiscoveryAddressManager {
 
 impl AddressManager for DiscoveryAddressManager {
     // Register open discovery protocol
-    fn register(&self, id: SessionId, pid: ProtocolId, version: &str) -> bool {
-        let is_anchor = self
-            .network_state
-            .with_peer_registry(|reg| reg.is_anchor(id));
-        if !is_anchor {
-            self.network_state.with_peer_registry_mut(|reg| {
-                reg.get_peer_mut(id).map(|peer| {
-                    peer.protocols.insert(pid, version.to_owned());
-                })
-            });
-        }
-        !is_anchor
+    fn register(&self, id: SessionId, pid: ProtocolId, version: &str) -> RegisterResult {
+        self.network_state.with_peer_registry_mut(|reg| {
+            if reg.is_anchor(id) {
+                return RegisterResult::Anchor;
+            }
+            if let Some(peer) = reg.get_peer_mut(id) {
+                peer.protocols.insert(pid, version.to_owned());
+                RegisterResult::Registered
+            } else {
+                RegisterResult::Unregistered
+            }
+        })
+    }
+
+    fn is_registered(&self, id: SessionId) -> bool {
+        self.network_state
+            .with_peer_registry(|reg| reg.get_peer(id).is_some() && !reg.is_anchor(id))
     }
 
     // remove registered discovery protocol
@@ -348,14 +369,7 @@ impl AddressManager for DiscoveryAddressManager {
     }
 
     fn is_valid_addr(&self, addr: &Multiaddr) -> bool {
-        if !self.discovery_local_address {
-            match multiaddr_to_socketaddr(addr) {
-                Some(socket_addr) => is_reachable(socket_addr.ip()),
-                None => true,
-            }
-        } else {
-            true
-        }
+        is_allowed_remote_addr(addr, !self.discovery_local_address)
     }
 
     fn add_new_addr(&mut self, session_id: SessionId, addr: (Multiaddr, Flags)) {
@@ -421,117 +435,4 @@ impl AddressManager for DiscoveryAddressManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{PeerId, SupportProtocols};
-
-    #[test]
-    fn rejects_nodes_message_with_three_thousand_addresses() {
-        // Reproducer: 1000 items × 3 addresses = 3000 total.
-        // This passes per-item checks (each ≤ 3) but exceeds
-        // the total-address cap enforced by verify_nodes_message.
-        let nodes = Nodes {
-            announce: false,
-            items: (0..MAX_ADDR_TO_SEND)
-                .map(|item_index| Node {
-                    addresses: (0..MAX_ADDRS)
-                        .map(|address_index| {
-                            let port = 10_000 + item_index * MAX_ADDRS + address_index;
-                            format!(
-                                "/ip4/127.0.0.1/tcp/{}/p2p/{}",
-                                port,
-                                PeerId::random().to_base58()
-                            )
-                            .parse()
-                            .unwrap()
-                        })
-                        .collect(),
-                    flags: Flags::COMPATIBILITY,
-                })
-                .collect(),
-        };
-
-        let total_addresses: usize = nodes.items.iter().map(|node| node.addresses.len()).sum();
-        assert_eq!(MAX_ADDR_TO_SEND * MAX_ADDRS, total_addresses);
-
-        // The message still fits within the Discovery frame limit.
-        let encoded_len = encode(DiscoveryMessage::Nodes(nodes.clone())).len();
-        assert!(encoded_len < SupportProtocols::Discovery.max_frame_length());
-
-        // The message is now rejected by verify_nodes_message.
-        assert!(verify_nodes_message(&nodes).is_some());
-    }
-
-    #[test]
-    fn accepts_nodes_message_with_legitimate_address_count() {
-        // 1000 items × 1 address = 1000 total addresses.
-        // This matches the intended protocol behaviour and must
-        // still pass validation after the hotfix.
-        let nodes = Nodes {
-            announce: false,
-            items: (0..MAX_ADDR_TO_SEND)
-                .map(|item_index| Node {
-                    addresses: {
-                        let port = 10_000 + item_index;
-                        vec![
-                            format!(
-                                "/ip4/127.0.0.1/tcp/{}/p2p/{}",
-                                port,
-                                PeerId::random().to_base58()
-                            )
-                            .parse()
-                            .unwrap(),
-                        ]
-                    },
-                    flags: Flags::COMPATIBILITY,
-                })
-                .collect(),
-        };
-
-        let total_addresses: usize = nodes.items.iter().map(|node| node.addresses.len()).sum();
-        assert_eq!(MAX_ADDR_TO_SEND, total_addresses);
-
-        assert!(verify_nodes_message(&nodes).is_none());
-    }
-
-    #[test]
-    fn rejects_announce_with_too_many_total_addresses() {
-        // Announce messages are capped at ANNOUNCE_THRESHOLD total
-        // addresses (10), even if each item individually ≤ MAX_ADDRS.
-        let nodes = Nodes {
-            announce: true,
-            items: (0..ANNOUNCE_THRESHOLD)
-                .map(|item_index| Node {
-                    addresses: {
-                        let port = 10_000 + item_index;
-                        // Two addresses per item — exceeds
-                        // ANNOUNCE_THRESHOLD total when summed.
-                        vec![
-                            format!(
-                                "/ip4/127.0.0.1/tcp/{}/p2p/{}",
-                                port,
-                                PeerId::random().to_base58()
-                            )
-                            .parse()
-                            .unwrap(),
-                            format!(
-                                "/ip4/127.0.0.2/tcp/{}/p2p/{}",
-                                port,
-                                PeerId::random().to_base58()
-                            )
-                            .parse()
-                            .unwrap(),
-                        ]
-                    },
-                    flags: Flags::COMPATIBILITY,
-                })
-                .collect(),
-        };
-
-        let total_addresses: usize = nodes.items.iter().map(|node| node.addresses.len()).sum();
-        // 10 items × 2 addresses = 20 > ANNOUNCE_THRESHOLD (10)
-        assert_eq!(ANNOUNCE_THRESHOLD * 2, total_addresses);
-
-        assert!(verify_nodes_message(&nodes).is_some());
-    }
-}
+mod tests;

@@ -1,5 +1,4 @@
 use ckb_constant::sync::{BAD_MESSAGE_BAN_TIME, SYNC_USELESS_BAN_TIME};
-use ckb_types::core::error::ARGV_TOO_LONG_TEXT;
 use std::fmt::{self, Display, Formatter};
 use std::time::Duration;
 
@@ -116,6 +115,10 @@ pub enum StatusCode {
     TxPool = 501,
     /// Errors returned from the network layer
     Network = 502,
+    /// The pending compact block layout does not match the recorded missing
+    /// indexes. This is a local state mismatch instead of a peer fault, so it
+    /// must not ban the responding peer.
+    CompactBlockStateMismatch = 503,
 }
 
 impl StatusCode {
@@ -165,13 +168,6 @@ impl Status {
     pub fn should_ban(&self) -> Option<Duration> {
         if !(400..500).contains(&(self.code as u16)) {
             return None;
-        }
-        if let Some(context) = &self.context {
-            // TODO: it might be worthwhile to formalize all error texts
-            // that won't be banned.
-            if context.contains(ARGV_TOO_LONG_TEXT) {
-                return None;
-            }
         }
         match self.code {
             StatusCode::GetHeadersMissCommonAncestors => Some(SYNC_USELESS_BAN_TIME),

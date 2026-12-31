@@ -1,5 +1,5 @@
+use crate::NetworkState;
 use crate::network::async_disconnect_with_message;
-use crate::{Flags, NetworkState};
 use ckb_logger::debug;
 use p2p::{
     async_trait,
@@ -26,14 +26,11 @@ impl ServiceProtocol for Feeler {
 
     async fn connected(&mut self, context: ProtocolContextMutRef<'_>, _version: &str) {
         let session = context.session;
-        if context.session.ty.is_outbound() {
-            let flags = self.network_state.with_peer_registry(|reg| {
-                if let Some(p) = reg.feeler_flags(&session.address) {
-                    p
-                } else {
-                    Flags::COMPATIBILITY
-                }
-            });
+        if context.session.ty.is_outbound()
+            && let Some(flags) = self.network_state.with_peer_registry(|reg| {
+                reg.feeler_flags_for_session(session.id, &session.address)
+            })
+        {
             self.network_state.with_peer_store_mut(|peer_store| {
                 peer_store.add_outbound_addr(session.address.clone(), flags);
             });
@@ -50,7 +47,7 @@ impl ServiceProtocol for Feeler {
     async fn disconnected(&mut self, context: ProtocolContextMutRef<'_>) {
         let session = context.session;
         self.network_state.with_peer_registry_mut(|reg| {
-            reg.remove_feeler(&session.address);
+            reg.remove_feeler_session(session.id);
         });
         debug!("peer={} FeelerProtocol.disconnected", session.address);
     }

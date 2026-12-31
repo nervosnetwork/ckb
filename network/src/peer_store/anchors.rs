@@ -37,4 +37,8 @@ impl Anchors {
     pub fn contains(&self, addr: &Multiaddr) -> bool {
         self.addrs.contains(addr)
     }
+
+    pub(crate) fn retain(&mut self, f: impl FnMut(&Multiaddr) -> bool) {
+        self.addrs.retain(f);
+    }
 }

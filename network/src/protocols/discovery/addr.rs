@@ -37,9 +37,21 @@ impl MisbehaveResult {
     }
 }
 
+/// Result of registering a session with the Discovery protocol
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisterResult {
+    /// Registered non-anchor peer that participates in discovery
+    Registered,
+    /// Anchor (block-relay-only) peer: keep connected, skip discovery
+    Anchor,
+    /// Unregistered session (or active feeler): disconnect immediately
+    Unregistered,
+}
+
 // FIXME: Should be peer store?
 pub trait AddressManager {
-    fn register(&self, id: SessionId, pid: ProtocolId, version: &str) -> bool;
+    fn register(&self, id: SessionId, pid: ProtocolId, version: &str) -> RegisterResult;
+    fn is_registered(&self, id: SessionId) -> bool;
     fn unregister(&self, id: SessionId, pid: ProtocolId);
     fn is_valid_addr(&self, addr: &Multiaddr) -> bool;
     fn add_new_addr(&mut self, session_id: SessionId, addr: (Multiaddr, Flags));
