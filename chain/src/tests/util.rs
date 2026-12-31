@@ -25,43 +25,45 @@ pub(crate) fn start_chain(consensus: Option<Consensus>) -> (ChainServiceScope, S
     start_chain_with_tx_pool_config(consensus, TxPoolConfig::default())
 }
 
+pub(super) fn test_consensus() -> Consensus {
+    let (_, _, always_success_script) = always_success_cell();
+    let tx = create_always_success_tx();
+    let dao = genesis_dao_data(vec![&tx]).unwrap();
+    // create genesis block with N txs
+    let transactions: Vec<TransactionView> = (0..10u64)
+        .map(|i| {
+            let data = Bytes::from(i.to_le_bytes().to_vec());
+            TransactionBuilder::default()
+                .input(CellInput::new(OutPoint::null(), 0))
+                .output(
+                    CellOutput::new_builder()
+                        .capacity(capacity_bytes!(50_000))
+                        .lock(always_success_script.clone())
+                        .build(),
+                )
+                .output_data(data)
+                .build()
+        })
+        .collect();
+
+    let genesis_block = BlockBuilder::default()
+        .dao(dao)
+        .compact_target(DIFF_TWO)
+        .transaction(tx)
+        .transactions(transactions)
+        .build();
+    ConsensusBuilder::default()
+        .cellbase_maturity(EpochNumberWithFraction::new(0, 0, 1))
+        .genesis_block(genesis_block)
+        .build()
+}
+
 pub(crate) fn start_chain_with_tx_pool_config(
     consensus: Option<Consensus>,
     tx_pool_config: TxPoolConfig,
 ) -> (ChainServiceScope, Shared, HeaderView) {
     let builder = SharedBuilder::with_temp_db();
-    let (_, _, always_success_script) = always_success_cell();
-    let consensus = consensus.unwrap_or_else(|| {
-        let tx = create_always_success_tx();
-        let dao = genesis_dao_data(vec![&tx]).unwrap();
-        // create genesis block with N txs
-        let transactions: Vec<TransactionView> = (0..10u64)
-            .map(|i| {
-                let data = Bytes::from(i.to_le_bytes().to_vec());
-                TransactionBuilder::default()
-                    .input(CellInput::new(OutPoint::null(), 0))
-                    .output(
-                        CellOutput::new_builder()
-                            .capacity(capacity_bytes!(50_000))
-                            .lock(always_success_script.clone())
-                            .build(),
-                    )
-                    .output_data(data)
-                    .build()
-            })
-            .collect();
-
-        let genesis_block = BlockBuilder::default()
-            .dao(dao)
-            .compact_target(DIFF_TWO)
-            .transaction(tx)
-            .transactions(transactions)
-            .build();
-        ConsensusBuilder::default()
-            .cellbase_maturity(EpochNumberWithFraction::new(0, 0, 1))
-            .genesis_block(genesis_block)
-            .build()
-    });
+    let consensus = consensus.unwrap_or_else(test_consensus);
 
     let config = BlockAssemblerConfig {
         code_hash: h256!("0x0"),

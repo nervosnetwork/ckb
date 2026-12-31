@@ -12,6 +12,7 @@ mod load_input_data_hash_cell;
 mod non_contextual_block_txs_verify;
 mod orphan_block_pool;
 mod reward;
+mod storage_recovery;
 mod truncate;
 mod uncle;
 mod unverified_tip;
