@@ -1,3 +1,4 @@
+use crate::component::RemoteTx;
 use crate::{
     component::{
         entry::TxEntry,
@@ -135,15 +136,21 @@ fn remove_entries_by_transaction_hash() {
     assert_eq!(queue.len(), 1);
     assert!(queue.remove_tx_by_hash(&tx_hash).is_some());
 
-    let mut orphan = OrphanPool::new();
-    assert!(orphan.add_orphan_tx(tx.clone(), 0.into(), 0).is_empty());
+    let mut orphan = OrphanPool::default();
+    assert!(
+        orphan
+            .add_orphan_tx(
+                tx.clone(),
+                RemoteTx::relay(0.into(), 0),
+                tx.input_pts_iter().next().unwrap()
+            )
+            .is_empty()
+    );
     assert!(orphan.get_by_tx_hash(&tx_hash).is_some());
     assert!(orphan.get_by_tx_hash(&alternate_hash).is_none());
     assert!(orphan.remove_orphan_tx_by_hash(&alternate_hash).is_none());
     assert_eq!(orphan.len(), 1);
-    orphan.remove_orphan_txs_by_hash([alternate_hash.clone()].into_iter());
-    assert_eq!(orphan.len(), 1);
-    orphan.remove_orphan_txs_by_hash([tx_hash.clone()].into_iter());
+    assert!(orphan.remove_orphan_tx_by_hash(&tx_hash).is_some());
     assert_eq!(orphan.len(), 0);
 
     let mut single_pool = PoolMap::new(DEFAULT_MAX_ANCESTORS_COUNT);
@@ -182,4 +189,33 @@ fn remove_entries_by_transaction_hash() {
         pool.remove_entry_and_descendants_by_tx_hash(&tx_hash).len(),
         2
     );
+}
+
+#[test]
+fn orphan_promotion_preserves_queued_witness_and_short_id_collisions() {
+    let parent = build_tx(vec![], 1);
+    let missing = OutPoint::new(parent.hash(), 0);
+    let tx = build_tx(vec![(&parent.hash(), 0)], 1);
+    let witness = tx
+        .as_advanced_builder()
+        .witness(ckb_types::bytes::Bytes::from_static(b"other witness"))
+        .build();
+    let collision = tx.clone().fake_hash(alternate_hash(&tx.hash()));
+    let id = tx.proposal_short_id();
+    for queued in [witness, collision] {
+        let mut queue = VerifyQueue::new(100);
+        queue.add_tx(queued.clone(), false, None).unwrap();
+        queue
+            .orphans
+            .add_orphan_tx(tx.clone(), RemoteTx::relay(1.into(), 1), missing.clone());
+        assert!(queue.retry_orphan(&id, &missing, Some(100)).is_none());
+        assert_eq!(queue.orphans.len(), 1);
+        let first = queue.pop_front(false).unwrap();
+        assert_eq!(first.tx.hash(), queued.hash());
+        assert_eq!(first.tx.witness_hash(), queued.witness_hash());
+        let second = queue.pop_front(false).unwrap();
+        assert_eq!(second.tx.hash(), tx.hash());
+        assert_eq!(second.tx.witness_hash(), tx.witness_hash());
+        assert_eq!(queue.orphans.len(), 0);
+    }
 }
