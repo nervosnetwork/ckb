@@ -10,6 +10,34 @@ use crate::{
 use std::collections::HashSet;
 
 #[test]
+fn test_ignore_addr_empty_after_base_addr() {
+    let mut peer_store: PeerStore = Default::default();
+    // Discovery accepts these as valid multiaddrs, but they become empty once
+    // transport-only protocols are stripped before storing.
+    let addrs = [
+        "/ws",
+        "/wss",
+        "/memory/1",
+        "/ws/memory/1",
+        "/tls/example.com/wss",
+    ]
+    .iter()
+    .map(|addr| addr.parse::<Multiaddr>().unwrap())
+    .chain(std::iter::once(Multiaddr::try_from(Vec::new()).unwrap()));
+    for addr in addrs {
+        peer_store
+            .add_addr(addr.clone(), Flags::COMPATIBILITY)
+            .unwrap();
+        peer_store.add_outbound_addr(addr, Flags::COMPATIBILITY);
+    }
+    assert_eq!(peer_store.addr_manager().count(), 0);
+
+    let addr = random_addr();
+    peer_store.add_addr(addr, Flags::COMPATIBILITY).unwrap();
+    assert_eq!(peer_store.addr_manager().count(), 1);
+}
+
+#[test]
 fn test_add_connected_peer() {
     let mut peer_store: PeerStore = Default::default();
     let addr = random_addr();
@@ -171,6 +199,42 @@ fn test_attempt_ban() {
             .len(),
         0
     );
+}
+
+#[test]
+fn test_fetch_addrs_to_feeler_skips_banned_addrs() {
+    let _faketime_guard = ckb_systemtime::faketime();
+    _faketime_guard.set_faketime(1);
+
+    let mut peer_store: PeerStore = Default::default();
+    let banned_addr: Multiaddr = format!(
+        "/ip4/203.0.113.10/tcp/8115/p2p/{}",
+        PeerId::random().to_base58()
+    )
+    .parse()
+    .unwrap();
+    let allowed_addr: Multiaddr = format!(
+        "/ip4/203.0.113.11/tcp/8115/p2p/{}",
+        PeerId::random().to_base58()
+    )
+    .parse()
+    .unwrap();
+    peer_store
+        .add_addr(banned_addr.clone(), Flags::COMPATIBILITY)
+        .unwrap();
+    peer_store
+        .add_addr(allowed_addr.clone(), Flags::COMPATIBILITY)
+        .unwrap();
+
+    // Advance past the 1-minute tried cooldown so both addresses are eligible.
+    _faketime_guard.set_faketime(120_000);
+    assert_eq!(peer_store.fetch_addrs_to_feeler(5, |_| true).len(), 2);
+
+    // Ban one address via subnet/IP; fetch_addrs_to_feeler must exclude it.
+    peer_store.ban_addr(&banned_addr, 60_000, "banned feeler target".into());
+    let fetched = peer_store.fetch_addrs_to_feeler(5, |_| true);
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].addr, allowed_addr);
 }
 
 #[test]
@@ -657,4 +721,84 @@ fn test_support_dns_store() {
         .unwrap();
     assert_eq!(peer_store.fetch_addrs_to_feeler(2, |_| true).len(), 1);
     assert_eq!(peer_store.fetch_addrs_to_feeler(1, |_| true)[0].addr, addr);
+}
+
+#[test]
+fn test_ban_list_canonicalizes_ipv4_mapped_and_base_addr() {
+    let mut peer_store = PeerStore::default();
+    let v4_addr: Multiaddr = format!("/ip4/8.8.8.8/tcp/8115/p2p/{}", PeerId::random().to_base58())
+        .parse()
+        .unwrap();
+    let mapped_v6: Multiaddr = format!(
+        "/ip6/::ffff:8.8.8.8/tcp/8115/p2p/{}",
+        PeerId::random().to_base58()
+    )
+    .parse()
+    .unwrap();
+    let fused: Multiaddr = format!(
+        "/ip4/8.8.8.8/ws/tcp/8115/ip4/1.1.1.1/tcp/8115/p2p/{}",
+        PeerId::random().to_base58()
+    )
+    .parse()
+    .unwrap();
+
+    peer_store.ban_addr(&v4_addr, 60_000, "test".into());
+    assert!(peer_store.is_addr_banned(&v4_addr));
+    assert!(peer_store.is_addr_banned(&mapped_v6));
+    assert!(peer_store.is_addr_banned(&fused));
+
+    // Legacy or manual IPv4-mapped IPv6 CIDRs (/96..=/128) share canonical IPv4 ban/unban state.
+    let mapped_cidr: ipnetwork::IpNetwork = "::ffff:192.168.1.0/120".parse().unwrap();
+    let v4_in_cidr: std::net::IpAddr = "192.168.1.42".parse().unwrap();
+    let mapped_in_cidr: std::net::IpAddr = "::ffff:192.168.1.42".parse().unwrap();
+    let v4_outside: std::net::IpAddr = "192.168.2.1".parse().unwrap();
+    peer_store.ban_network(mapped_cidr, 60_000, "legacy".into());
+    assert!(peer_store.ban_list().is_ip_banned(&v4_in_cidr));
+    assert!(peer_store.ban_list().is_ip_banned(&mapped_in_cidr));
+    assert!(!peer_store.ban_list().is_ip_banned(&v4_outside));
+
+    peer_store.mut_ban_list().unban_network(&mapped_cidr);
+    assert!(!peer_store.ban_list().is_ip_banned(&v4_in_cidr));
+    assert!(!peer_store.ban_list().is_ip_banned(&mapped_in_cidr));
+
+    // Loading a legacy ban_list.db with host-bit CIDRs and overlapping IPv4/mapped entries
+    // collapses them to one canonical network keeping the longer expiry, and unbanning cleans all.
+    let now_ms = ckb_systemtime::unix_time_as_millis();
+    let legacy_records = vec![
+        crate::peer_store::types::BannedAddr {
+            address: "192.168.1.0/24".parse().unwrap(),
+            ban_until: now_ms + 30_000,
+            ban_reason: "earlier".into(),
+            created_at: now_ms,
+        },
+        crate::peer_store::types::BannedAddr {
+            address: "::ffff:192.168.1.5/120".parse().unwrap(),
+            ban_until: now_ms + 60_000,
+            ban_reason: "later-host-bits".into(),
+            created_at: now_ms,
+        },
+        crate::peer_store::types::BannedAddr {
+            address: "8.8.8.8/32".parse().unwrap(),
+            ban_until: now_ms + 60_000,
+            ban_reason: "active".into(),
+            created_at: now_ms,
+        },
+        crate::peer_store::types::BannedAddr {
+            address: "::ffff:8.8.8.8/128".parse().unwrap(),
+            ban_until: now_ms.saturating_sub(1_000),
+            ban_reason: "expired".into(),
+            created_at: now_ms.saturating_sub(60_000),
+        },
+    ];
+    let json = serde_json::to_vec(&legacy_records).unwrap();
+    let mut loaded = crate::peer_store::ban_list::BanList::load(json.as_slice()).unwrap();
+    assert_eq!(loaded.count(), 2);
+    assert!(loaded.is_ip_banned(&v4_in_cidr));
+    assert!(loaded.is_ip_banned(&"8.8.8.8".parse().unwrap()));
+    assert!(loaded.is_ip_banned(&"::ffff:8.8.8.8".parse().unwrap()));
+
+    loaded.unban_network(&"192.168.1.0/24".parse().unwrap());
+    assert_eq!(loaded.count(), 1);
+    assert!(!loaded.is_ip_banned(&v4_in_cidr));
+    assert!(!loaded.is_ip_banned(&mapped_in_cidr));
 }

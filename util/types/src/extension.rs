@@ -70,6 +70,26 @@ impl BuildCompactBlock for packed::CompactBlock {
         block: &core::BlockView,
         prefilled_transactions_indexes: &HashSet<usize>,
     ) -> packed::CompactBlock {
+        // Detect any ProposalShortId that appears more than once among non-cellbase
+        // transactions (including explicitly prefilled ones). Promoting all colliding
+        // transactions into `prefilled_transactions` keeps `short_ids` unique and
+        // disjoint from non-cellbase prefilled transactions, matching
+        // `ShortIdsVerifier` without changing consensus rules.
+        let colliding_short_ids = {
+            let mut colliding = HashSet::new();
+            let tx_hashes = block.tx_hashes();
+            if tx_hashes.len() > 2 {
+                let mut seen = HashSet::with_capacity(tx_hashes.len() - 1);
+                for tx_hash in tx_hashes.iter().skip(1) {
+                    let short_id = packed::ProposalShortId::from_tx_hash(tx_hash);
+                    if !seen.insert(short_id.clone()) {
+                        colliding.insert(short_id);
+                    }
+                }
+            }
+            colliding
+        };
+
         // always prefill cellbase
         let prefilled_transactions_len = prefilled_transactions_indexes.len() + 1;
         let mut short_ids: Vec<packed::ProposalShortId> = Vec::with_capacity(
@@ -82,8 +102,10 @@ impl BuildCompactBlock for packed::CompactBlock {
         let mut prefilled_transactions = Vec::with_capacity(prefilled_transactions_len);
 
         for (transaction_index, transaction) in block.transactions().into_iter().enumerate() {
+            let short_id = transaction.proposal_short_id();
             if prefilled_transactions_indexes.contains(&transaction_index)
                 || transaction.is_cellbase()
+                || colliding_short_ids.contains(&short_id)
             {
                 let prefilled_tx = packed::IndexTransaction::new_builder()
                     .index(transaction_index)
@@ -91,7 +113,7 @@ impl BuildCompactBlock for packed::CompactBlock {
                     .build();
                 prefilled_transactions.push(prefilled_tx);
             } else {
-                short_ids.push(transaction.proposal_short_id());
+                short_ids.push(short_id);
             }
         }
 
@@ -174,12 +196,4 @@ impl CalcExtraHash for packed::Block {
 }
 
 #[cfg(test)]
-mod test {
-    use crate::{h256, packed, prelude::*};
-    #[test]
-    fn empty_extra_hash() {
-        let block = packed::Block::new_builder().build();
-        let expect = h256!("0x0");
-        assert_eq!(block.calc_extra_hash().extra_hash(), expect.into());
-    }
-}
+mod test;

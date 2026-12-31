@@ -14,7 +14,7 @@ use crate::{
         SupportProtocols,
         hole_punching::{
             HolePunching, MAX_HOPS,
-            component::{forward_sync, try_nat_traversal},
+            component::{forward_sync, select_traversal_addrs, try_nat_traversal},
             status::{Status, StatusCode},
         },
     },
@@ -106,68 +106,66 @@ impl<'a> ConnectionSyncProcess<'a> {
                         metrics.ckb_hole_punching_passive_count.inc();
                     }
 
-                    let listens_info = self
-                        .protocol
-                        .pending_delivered
-                        .get(&content.from)
-                        .map(|info| info.0.clone());
+                    let Some((listens, _)) = self.protocol.pending_delivered.get(&content.from)
+                    else {
+                        return StatusCode::Ignore
+                            .with_context("the from peer id is not in the pending list");
+                    };
 
-                    match listens_info {
-                        Some(listens) => {
-                            let tasks = listens
-                                .into_iter()
-                                .map(|listen_addr| {
-                                    Box::pin(try_nat_traversal(self.bind_addr, listen_addr))
-                                })
-                                .collect::<Vec<_>>();
-
-                            if tasks.is_empty() {
-                                return StatusCode::Ignore.with_context("no valid listen address");
-                            }
-
-                            debug!(
-                                "current peer is the target peer {}, start NAT traversal",
-                                content.to
-                            );
-
-                            match self
-                                .protocol
-                                .network_state
-                                .config
-                                .listen_addresses
-                                .first()
-                                .cloned()
-                            {
-                                Some(listen_addr) => {
-                                    let control: ServiceAsyncControl = self.p2p_control.clone();
-                                    runtime::spawn(async move {
-                                        if let Ok(((stream, addr), _)) = select_ok(tasks).await {
-                                            debug!("NAT traversal success, addr: {:?}", addr);
-                                            if let Some(metrics) = ckb_metrics::handle() {
-                                                metrics
-                                                    .ckb_hole_punching_passive_success_count
-                                                    .inc();
-                                            }
-
-                                            let _ignore = control
-                                                .raw_session(
-                                                    stream,
-                                                    addr,
-                                                    RawSessionInfo::inbound(listen_addr),
-                                                )
-                                                .await;
-                                        }
-                                    });
-                                    Status::ok()
-                                }
-                                None => {
-                                    StatusCode::Ignore.with_context("no listen address configured")
-                                }
-                            }
-                        }
-                        None => StatusCode::Ignore
-                            .with_context("the from peer id is not in the pending list"),
+                    let target_addrs =
+                        select_traversal_addrs(listens.clone(), self.protocol.global_ip_only);
+                    if target_addrs.is_empty() {
+                        self.protocol.pending_delivered.remove(&content.from);
+                        return StatusCode::Ignore.with_context("no valid listen address");
                     }
+
+                    let Some(listen_addr) = self
+                        .protocol
+                        .network_state
+                        .config
+                        .listen_addresses
+                        .first()
+                        .cloned()
+                    else {
+                        return StatusCode::Ignore.with_context("no listen address configured");
+                    };
+
+                    let Ok(permit) = std::sync::Arc::clone(&self.protocol.nat_traversal_permits)
+                        .try_acquire_owned()
+                    else {
+                        return StatusCode::TooManyRequests
+                            .with_context("too many concurrent NAT traversals");
+                    };
+
+                    // Consume the pending entry only after acquiring a traversal permit, so a
+                    // transient busy rejection does not drop a legitimate pending request.
+                    self.protocol.pending_delivered.remove(&content.from);
+
+                    let tasks = target_addrs
+                        .into_iter()
+                        .map(|addr| Box::pin(try_nat_traversal(self.bind_addr, addr)))
+                        .collect::<Vec<_>>();
+
+                    debug!(
+                        "current peer is the target peer {}, start NAT traversal",
+                        content.to
+                    );
+
+                    let control: ServiceAsyncControl = self.p2p_control.clone();
+                    runtime::spawn(async move {
+                        let _permit = permit;
+                        if let Ok(((stream, addr), _)) = select_ok(tasks).await {
+                            debug!("NAT traversal success, addr: {:?}", addr);
+                            if let Some(metrics) = ckb_metrics::handle() {
+                                metrics.ckb_hole_punching_passive_success_count.inc();
+                            }
+
+                            let _ignore = control
+                                .raw_session(stream, addr, RawSessionInfo::inbound(listen_addr))
+                                .await;
+                        }
+                    });
+                    Status::ok()
                 }
             }
         }
