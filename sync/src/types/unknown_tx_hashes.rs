@@ -3,7 +3,7 @@ use ckb_network::PeerIndex;
 use ckb_types::packed::Byte32;
 use keyed_priority_queue::{Entry, KeyedPriorityQueue};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     time::Instant,
 };
 
@@ -85,23 +85,51 @@ impl UnknownTxHashes {
         }
     }
 
-    pub(super) fn pop_due(&mut self) -> HashMap<PeerIndex, Vec<Byte32>> {
-        let now = Instant::now();
+    pub(super) fn pop_due(
+        &mut self,
+        now: Instant,
+        connected: impl FnOnce() -> Option<HashSet<PeerIndex>>,
+    ) -> HashMap<PeerIndex, Vec<Byte32>> {
         let mut requests: HashMap<PeerIndex, Vec<Byte32>> = HashMap::new();
+        if !self
+            .queue
+            .peek()
+            .is_some_and(|(_, priority)| priority.should_request(now))
+        {
+            return requests;
+        }
+        // Take the Relay snapshot under the queue lock, only when requests are due.
+        let connected = connected();
+        let mut requested = Vec::new();
         while self
             .queue
             .peek()
             .is_some_and(|(_, priority)| priority.should_request(now))
         {
             let (hash, mut priority) = self.queue.pop().expect("peeked transaction");
-            // An expired owner leaves the candidate list whether or not a backup exists.
-            if let Some(previous) = priority.requesting_peer() {
-                self.unlink(previous, &hash);
+            let previous = priority.requesting_peer();
+            if let Some(connected) = &connected {
+                // next_request_peer removes the expired owner in retry order.
+                priority.peers.retain(|peer| {
+                    if Some(*peer) == previous || connected.contains(peer) {
+                        return true;
+                    }
+                    self.unlink(*peer, &hash);
+                    false
+                });
+            }
+            if let Some(peer) = previous {
+                self.unlink(peer, &hash);
             }
             if let Some(peer) = priority.next_request_peer() {
                 requests.entry(peer).or_default().push(hash.clone());
-                self.queue.push(hash, priority);
+                requested.push((hash, priority));
             }
+        }
+        let request_time = Instant::now().max(now);
+        for (hash, mut priority) in requested {
+            priority.request_time = request_time;
+            self.queue.push(hash, priority);
         }
         requests
     }
@@ -178,7 +206,7 @@ mod tests {
             UnknownTxHashPriority::for_test(a, expired, true),
         );
         pending.add_candidate(b, retry.clone());
-        let requests = pending.pop_due();
+        let requests = pending.pop_due(Instant::now(), || None);
         assert_eq!(requests.get(&b), Some(&vec![retry.clone()]));
         assert!(pending.get_priority(&single).is_none());
         assert_index_matches_queue(&pending);

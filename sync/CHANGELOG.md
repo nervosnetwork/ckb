@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.4](https://github.com/nervosnetwork/ckb/compare/ckb-sync-v1.3.3...ckb-sync-v1.3.4) - 2026-12-28
+
+### Changed
+
+- *(sync)* simplify transaction request queue handling (#5421) (by @nkysg)
+
+### Fixed
+
+- *(types)* prefill colliding non-cellbase ProposalShortIds in CompactBlock::build_from_block (by @eval-exec)
+- *(sync)* enforce strict V0/V1 Molecule decoding on SendBlock and CompactBlock (by @eval-exec)
+- harden network, relay, tx-pool, and light-client validation paths (by @zhangsoledad)
+- *(relay)* refetch txs after sender ban or rejected witness variants (by @Officeyutong)
+- *(verification)* report a missing ancestor instead of panicking on median time (by @chenyukang)
+- close sync, tx-pool, and epoch index gaps (by @zhangsoledad)
+- *(relay)* read requested transactions by index in GetBlockTransactions (by @Officeyutong)
+- *(relay)* attribute malformed BlockProposal txs to the sending peer (by @chenyukang)
+- *(relay)* deduplicate and validate relayed transaction bodies (by @chenyukang)
+- *(chain)* update canonical epoch index only after fork becomes main chain (by @Officeyutong)
+- *(sync)* prevent panic in compact block reconstruction due to mismatch (by @chenyukang)
+- *(sync)* check `SendHeaders` length before converting headers (by @Officeyutong)
+- *(sync)* budget the side-chain parent walk when locating common ancestors (by @chenyukang)
+- return errors instead of panicking on p2p paths (by @chenyukang)
+
+### Contributors
+
+- @eval-exec
+- @zhangsoledad
+- @Officeyutong
+- @chenyukang
+- @nkysg
+
 ## [1.3.3](https://github.com/nervosnetwork/ckb/compare/ckb-sync-v1.3.2...ckb-sync-v1.3.3) - 2026-09-28
 
 ### Changed

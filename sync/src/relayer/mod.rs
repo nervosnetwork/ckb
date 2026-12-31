@@ -55,6 +55,7 @@ use std::time::{Duration, Instant};
 pub const TX_PROPOSAL_TOKEN: u64 = 0;
 pub const ASK_FOR_TXS_TOKEN: u64 = 1;
 pub const TX_HASHES_TOKEN: u64 = 2;
+const EXPIRE_COMPACT_BLOCKS_TOKEN: u64 = 3;
 
 pub const MAX_RELAY_PEERS: usize = 128;
 pub const MAX_RELAY_TXS_NUM_PER_BATCH: usize = 32767;
@@ -134,12 +135,7 @@ impl Relayer {
                 }
             }
             packed::RelayMessageUnionReader::RelayTransactions(reader) => {
-                if reader.check_data() {
-                    TransactionsProcess::new(reader, self, nc, peer).execute()
-                } else {
-                    StatusCode::ProtocolMessageIsMalformed
-                        .with_context("RelayTransactions is invalid")
-                }
+                TransactionsProcess::new(reader, self, nc, peer).execute()
             }
             packed::RelayMessageUnionReader::RelayTransactionHashes(reader) => {
                 TransactionHashesProcess::new(reader, self, peer).execute()
@@ -170,7 +166,9 @@ impl Relayer {
                     .await
             }
             packed::RelayMessageUnionReader::BlockProposal(reader) => {
-                BlockProposalProcess::new(reader, self).execute().await
+                BlockProposalProcess::new(reader, self, peer)
+                    .execute()
+                    .await
             }
         }
     }
@@ -386,11 +384,11 @@ impl Relayer {
 
         if !short_ids_set.is_empty() {
             let tx_pool = self.shared.shared().tx_pool_controller();
-            let fetch_txs = tx_pool.fetch_txs(short_ids_set).await;
-            if let Err(e) = fetch_txs {
-                return ReconstructionResult::Error(StatusCode::TxPool.with_context(e));
-            }
-            txs_map.extend(fetch_txs.unwrap());
+            let fetch_txs = match tx_pool.fetch_txs(short_ids_set).await {
+                Ok(fetch_txs) => fetch_txs,
+                Err(e) => return ReconstructionResult::Error(StatusCode::TxPool.with_context(e)),
+            };
+            txs_map.extend(fetch_txs);
         }
 
         let txs_len = compact_block.txs_len();
@@ -570,16 +568,17 @@ impl Relayer {
                     .collect(),
             )
             .await;
-        if let Err(err) = fetch_txs {
-            debug_target!(
-                crate::LOG_TARGET_RELAY,
-                "relayer prune_tx_proposal_request internal error: {:?}",
-                err,
-            );
-            return;
-        }
-
-        let txs = fetch_txs.unwrap();
+        let txs = match fetch_txs {
+            Ok(txs) => txs,
+            Err(err) => {
+                debug_target!(
+                    crate::LOG_TARGET_RELAY,
+                    "relayer prune_tx_proposal_request internal error: {:?}",
+                    err,
+                );
+                return;
+            }
+        };
 
         let mut peer_txs = HashMap::new();
         for (id, peer_indices) in get_block_proposals.into_iter() {
@@ -615,7 +614,9 @@ impl Relayer {
 
     /// Ask for relay transaction by hash from all peers
     pub async fn ask_for_txs(&self, nc: &Arc<dyn CKBProtocolContext + Sync>) {
-        for (peer, mut tx_hashes) in self.shared().state().pop_ask_for_txs() {
+        for (peer, mut tx_hashes) in self.shared().state().pop_ask_for_txs_at(Instant::now, || {
+            Some(nc.connected_peers().into_iter().collect())
+        }) {
             if !tx_hashes.is_empty() {
                 debug_target!(
                     crate::LOG_TARGET_RELAY,
@@ -656,50 +657,27 @@ impl Relayer {
         let mut selected: HashMap<PeerIndex, Vec<Byte32>> = HashMap::default();
         {
             for tx_verify_result in tx_verify_results {
-                match tx_verify_result {
-                    TxVerificationResult::Ok {
-                        original_peer,
-                        tx_hash,
-                    } => {
-                        for target in &connected_peers {
-                            match original_peer {
-                                Some(peer) => {
-                                    // broadcast tx hash to all connected peers except original peer
-                                    if peer != *target {
-                                        let hashes = selected
-                                            .entry(*target)
-                                            .or_insert_with(|| Vec::with_capacity(BUFFER_SIZE));
-                                        hashes.push(tx_hash.clone());
-                                    }
-                                }
-                                None => {
-                                    // since this tx is submitted through local rpc, it is assumed to be a new tx for all connected peers
-                                    let hashes = selected
-                                        .entry(*target)
-                                        .or_insert_with(|| Vec::with_capacity(BUFFER_SIZE));
-                                    hashes.push(tx_hash.clone());
-                                    self.shared.state().mark_as_known_tx(tx_hash.clone());
-                                }
-                            }
-                        }
-                    }
-                    TxVerificationResult::Reject { tx_hash } => {
-                        self.shared.state().remove_from_known_txs(&tx_hash);
-                    }
-                    TxVerificationResult::UnknownParents { peer, parents } => {
-                        // Verification can finish after this peer's Relay session closes.
-                        if !connected_peers.contains(&peer) {
-                            continue;
-                        }
-                        let tx_hashes: Vec<_> = {
-                            let mut tx_filter = self.shared.state().tx_filter();
-                            tx_filter.remove_expired();
-                            parents
-                                .into_iter()
-                                .filter(|tx_hash| !tx_filter.contains(tx_hash))
-                                .collect()
-                        };
-                        self.shared.state().add_ask_for_txs(peer, tx_hashes);
+                // Verification can finish after the source's Relay session closes.
+                if let TxVerificationResult::UnknownParents { peer, .. } = &tx_verify_result
+                    && !connected_peers.contains(peer)
+                {
+                    continue;
+                }
+                let Some((original_peer, tx_hash)) = self
+                    .shared
+                    .state()
+                    .apply_relay_tx_verify_result(tx_verify_result)
+                else {
+                    continue;
+                };
+                for target in &connected_peers {
+                    // broadcast tx hash to all connected peers except original peer, a tx
+                    // submitted through local rpc is assumed to be new for all connected peers
+                    if original_peer != Some(*target) {
+                        let hashes = selected
+                            .entry(*target)
+                            .or_insert_with(|| Vec::with_capacity(BUFFER_SIZE));
+                        hashes.push(tx_hash.clone());
                     }
                 }
             }
@@ -731,7 +709,7 @@ impl Relayer {
         if dropped > 0 {
             warn_target!(
                 crate::LOG_TARGET_RELAY,
-                "Dropped {} oldest transaction verification results from the relay queue",
+                "Dropped {} oldest transaction announcements from the relay queue",
                 dropped
             );
         }
@@ -826,6 +804,12 @@ fn build_and_broadcast_compact_block(
 #[async_trait]
 impl CKBProtocolHandler for Relayer {
     async fn init(&mut self, nc: Arc<dyn CKBProtocolContext + Sync>) {
+        nc.set_notify(
+            Duration::from_millis(ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT),
+            EXPIRE_COMPACT_BLOCKS_TOKEN,
+        )
+        .await
+        .expect("set_notify at init is ok");
         nc.set_notify(Duration::from_millis(100), TX_PROPOSAL_TOKEN)
             .await
             .expect("set_notify at init is ok");
@@ -848,62 +832,19 @@ impl CKBProtocolHandler for Relayer {
             return;
         }
 
-        let msg = match packed::RelayMessageReader::from_compatible_slice(&data) {
-            Ok(msg) => {
-                let item = msg.to_enum();
-                if let packed::RelayMessageUnionReader::CompactBlock(ref reader) = item {
-                    if reader.count_extra_fields() > 1 {
-                        info_target!(
-                            crate::LOG_TARGET_RELAY,
-                            "Peer {} sends us a malformed message: \
-                             too many fields in CompactBlock",
-                            peer_index
-                        );
-                        nc.ban_peer(
-                            peer_index,
-                            BAD_MESSAGE_BAN_TIME,
-                            String::from(
-                                "send us a malformed message: \
-                                 too many fields in CompactBlock",
-                            ),
-                        );
-                        return;
-                    } else {
-                        item
-                    }
-                } else {
-                    match packed::RelayMessageReader::from_slice(&data) {
-                        Ok(msg) => msg.to_enum(),
-                        _ => {
-                            info_target!(
-                                crate::LOG_TARGET_RELAY,
-                                "Peer {} sends us a malformed message: \
-                                 too many fields",
-                                peer_index
-                            );
-                            nc.ban_peer(
-                                peer_index,
-                                BAD_MESSAGE_BAN_TIME,
-                                String::from(
-                                    "send us a malformed message \
-                                     too many fields",
-                                ),
-                            );
-                            return;
-                        }
-                    }
-                }
-            }
-            _ => {
+        let msg = match packed::RelayMessageReader::from_wire_slice(&data) {
+            Ok(msg) => msg.to_enum(),
+            Err(err) => {
                 info_target!(
                     crate::LOG_TARGET_RELAY,
-                    "Peer {} sends us a malformed message",
-                    peer_index
+                    "Peer {} sends us a malformed message: {}",
+                    peer_index,
+                    err
                 );
                 nc.ban_peer(
                     peer_index,
                     BAD_MESSAGE_BAN_TIME,
-                    String::from("send us a malformed message"),
+                    format!("send us a malformed message: {err}"),
                 );
                 return;
             }
@@ -966,11 +907,36 @@ impl CKBProtocolHandler for Relayer {
             peer_index
         );
         self.shared.state().remove_relay_peer(peer_index);
+        self.shared
+            .state()
+            .pending_compact_blocks()
+            .await
+            .retain(|_, (peers, _)| {
+                if peers.remove(&peer_index).is_some() {
+                    ckb_util::shrink_to_fit!(peers, 4);
+                }
+                !peers.is_empty()
+            });
         // Retains all keys in the rate limiter that were used recently enough.
         self.rate_limiter.retain_recent();
     }
 
     async fn notify(&mut self, nc: Arc<dyn CKBProtocolContext + Sync>, token: u64) {
+        if token == EXPIRE_COMPACT_BLOCKS_TOKEN {
+            let now = unix_time_as_millis();
+            self.shared
+                .state()
+                .pending_compact_blocks()
+                .await
+                .retain(|hash, (peers, _)| {
+                    peers.retain(|_, request| {
+                        now.saturating_sub(request.requested_at)
+                            < ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT
+                    });
+                    !peers.is_empty() && self.shared.needs_block_body(hash)
+                });
+            return;
+        }
         // If self is in the IBD state, don't trigger any relayer notify.
         if self.shared.active_chain().is_initial_block_download() {
             if token == TX_HASHES_TOKEN {
@@ -989,7 +955,12 @@ impl CKBProtocolHandler for Relayer {
             TX_PROPOSAL_TOKEN => self.prune_tx_proposal_request(&nc).await,
             ASK_FOR_TXS_TOKEN => self.ask_for_txs(&nc).await,
             TX_HASHES_TOKEN => self.send_bulk_of_tx_hashes(&nc).await,
-            _ => unreachable!(),
+            _ => {
+                warn_target!(
+                    crate::LOG_TARGET_RELAY,
+                    "ignore unknown notify token: {token}"
+                );
+            }
         }
         trace_target!(
             crate::LOG_TARGET_RELAY,

@@ -1,3 +1,4 @@
+mod ask_for_txs;
 mod block_proposal_process;
 mod block_transactions_process;
 mod block_transactions_verifier;
@@ -10,6 +11,7 @@ mod get_block_transactions_process;
 mod get_transactions_process;
 pub(crate) mod helper;
 mod reconstruct_block;
+mod transactions_process;
 
 #[test]
 fn relay_disconnect_releases_inflight_transactions() {
@@ -199,7 +201,7 @@ fn delayed_unknown_parents_after_disconnect() {
     let mut relay = Relayer::new(ckb_chain::ChainController::faux(), Arc::clone(&shared));
     let [gone, live, block_only] = [1, 2, 3].map(PeerIndex::from);
     let mut context = helper::MockProtocolContext::new(SupportProtocols::RelayV3);
-    context.connected_peers.extend([live, block_only]);
+    context.set_connected_peers(vec![live, block_only]);
     context.full_relay_peers.push(live);
     let nc: Arc<dyn CKBProtocolContext + Sync> = Arc::new(context);
     let rt = tokio::runtime::Builder::new_current_thread()
