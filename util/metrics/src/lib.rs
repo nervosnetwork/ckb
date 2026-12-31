@@ -104,6 +104,16 @@ pub struct Metrics {
     pub ckb_tx_pool_sync_process: Histogram,
     /// Histogram for async process tx in txpool
     pub ckb_tx_pool_async_process: Histogram,
+    /// Current VM CPU budget mode: calibrated, cap_only or unavailable.
+    pub ckb_tx_pool_vm_calibration: IntGaugeVec,
+    /// Wall time spent initializing the process-wide VM calibration.
+    pub ckb_tx_pool_vm_calibration_seconds: Gauge,
+    /// Calibrated consensus cycles per millisecond, including policy slack.
+    pub ckb_tx_pool_vm_cycles_per_ms: Gauge,
+    /// Transaction verifications refused after exhausting their local CPU budget.
+    pub ckb_tx_pool_vm_cpu_budget_refusals_total: IntCounter,
+    /// Failed execution-thread CPU readings after the budget was enabled.
+    pub ckb_tx_pool_vm_cpu_clock_failures_total: IntCounter,
     /// Counter for relay compact block transaction count
     pub ckb_relay_cb_transaction_count: IntCounter,
     /// Counter for relay compact block reconstruct ok
@@ -252,6 +262,27 @@ static METRICS: std::sync::LazyLock<Metrics> = std::sync::LazyLock::new(|| {
         "The CKB tx_pool async process tx duration"
     )
     .unwrap(),
+    ckb_tx_pool_vm_calibration: register_int_gauge_vec!(
+        "ckb_tx_pool_vm_calibration",
+        "The active VM CPU budget mode",
+        &["mode"]
+    ).unwrap(),
+    ckb_tx_pool_vm_calibration_seconds: register_gauge!(
+        "ckb_tx_pool_vm_calibration_seconds",
+        "Wall time spent initializing VM CPU calibration"
+    ).unwrap(),
+    ckb_tx_pool_vm_cycles_per_ms: register_gauge!(
+        "ckb_tx_pool_vm_cycles_per_ms",
+        "Calibrated VM cycles per millisecond including policy slack"
+    ).unwrap(),
+    ckb_tx_pool_vm_cpu_budget_refusals_total: register_int_counter!(
+        "ckb_tx_pool_vm_cpu_budget_refusals_total",
+        "Transaction verifications refused by their local VM CPU budget"
+    ).unwrap(),
+    ckb_tx_pool_vm_cpu_clock_failures_total: register_int_counter!(
+        "ckb_tx_pool_vm_cpu_clock_failures_total",
+        "Execution-thread CPU clock failures"
+    ).unwrap(),
     ckb_relay_cb_transaction_count: register_int_counter!(
         "ckb_relay_cb_transaction_count",
         "The CKB relay compact block transaction count"
@@ -400,33 +431,4 @@ pub fn handle() -> Option<&'static Metrics> {
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::METRICS;
-    use std::ops::Deref;
-
-    // https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels
-    // The Metric names may contain ASCII letters and digits, as well as underscores and colons. It must match the regex [a-zA-Z_:][a-zA-Z0-9_:]*.
-    // The Metric Label names may contain ASCII letters, numbers, as well as underscores. They must match the regex [a-zA-Z_][a-zA-Z0-9_]*. Label names beginning with __ are reserved for internal use.
-    // Test that all metrics have valid names and labels
-    // Just simple call .deref() method to make sure all metrics are initialized successfully
-    // If the metrics name or label is invalid, this test will panic
-    #[test]
-    fn test_metrics_name() {
-        let _ = METRICS.deref();
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_bad_metrics_name() {
-        let res = prometheus::register_int_gauge!(
-            "ckb.chain.tip",
-            "a bad metric which contains '.' in its name"
-        );
-        assert!(res.is_err());
-        let res = prometheus::register_int_gauge!(
-            "ckb-chain-tip",
-            "a bad metric which contains '-' in its name"
-        );
-        assert!(res.is_err());
-    }
-}
+mod tests;

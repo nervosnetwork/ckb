@@ -1,3 +1,4 @@
+mod ask_for_txs;
 mod block_proposal_process;
 mod block_transactions_process;
 mod block_transactions_verifier;
@@ -12,5 +13,6 @@ pub(crate) mod helper;
 mod reconstruct_block;
 #[cfg(not(target_family = "wasm"))]
 mod tentacle_turmoil;
+mod transactions_process;
 #[cfg(not(target_family = "wasm"))]
 mod turmoil;

@@ -1,3 +1,4 @@
+mod epoch_index;
 use crate::migrate::Migrate;
 use ckb_app_config::DBConfig;
 use ckb_chain_spec::consensus::build_genesis_epoch_ext;

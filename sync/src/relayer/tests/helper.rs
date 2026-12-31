@@ -399,6 +399,7 @@ pub(crate) struct MockProtocolContext {
     bans: Option<Mutex<Vec<BanRecord>>>,
     protocol: SupportProtocols,
     sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+    connected_peers: Mutex<Option<Vec<PeerIndex>>>,
     #[cfg(not(target_family = "wasm"))]
     message_sent: tokio::sync::Notify,
     notifications: Mutex<Vec<(Duration, u64)>>,
@@ -427,6 +428,7 @@ impl MockProtocolContext {
             protocol,
             bans: None,
             sent_messages: Default::default(),
+            connected_peers: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             message_sent: Default::default(),
             notifications: Default::default(),
@@ -629,6 +631,15 @@ impl MockProtocolContext {
     pub(crate) fn remove_peer(&self, peer: PeerIndex) {
         self.peers.lock().unwrap().remove(&peer);
     }
+    pub(crate) fn banned_peers_len(&self) -> usize {
+        self.bans
+            .as_ref()
+            .map_or(0, |bans| bans.lock().unwrap().len())
+    }
+
+    pub(crate) fn set_connected_peers(&self, peers: Vec<PeerIndex>) {
+        *self.connected_peers.lock().unwrap() = Some(peers);
+    }
 }
 
 #[async_trait]
@@ -782,6 +793,9 @@ impl CKBProtocolContext for MockProtocolContext {
         unimplemented!();
     }
     fn connected_peers(&self) -> Vec<PeerIndex> {
+        if let Some(peers) = self.connected_peers.lock().unwrap().as_ref() {
+            return peers.clone();
+        }
         let mut peers: Vec<_> = self
             .peers
             .lock()

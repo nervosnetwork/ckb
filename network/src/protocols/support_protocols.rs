@@ -1,4 +1,9 @@
-use crate::ProtocolId;
+use crate::{
+    ProtocolId,
+    compress::{MAX_UNCOMPRESSED_LEN, clamp_decoded_payload_limit, default_decoded_payload_limit},
+};
+use ckb_chain_spec::consensus::Consensus;
+use ckb_types::{packed, prelude::*};
 use p2p::{
     builder::MetaBuilder,
     service::{ProtocolHandle, ProtocolMeta},
@@ -129,6 +134,35 @@ impl SupportProtocols {
         }
     }
 
+    /// Default maximum decompressed payload length for this protocol.
+    ///
+    /// Most protocols cap the decompressed payload at `max_frame_length - 1`
+    /// (leaving room for the 1-byte compression flag). `LightClient` and
+    /// `RelayV3` default to [`MAX_UNCOMPRESSED_LEN`] because legitimate proof
+    /// replies and batched `RelayTransactions` / `BlockTransactions` replies
+    /// can exceed their wire frame limits before compression.
+    pub fn default_decoded_payload_limit(&self) -> usize {
+        match self {
+            SupportProtocols::LightClient | SupportProtocols::RelayV3 => MAX_UNCOMPRESSED_LEN,
+            _ => default_decoded_payload_limit(self.max_frame_length()),
+        }
+    }
+
+    /// Maximum decompressed payload length for this protocol under `consensus`.
+    ///
+    /// For `Sync`, raises the default limit when a consensus-valid `SendBlock`
+    /// message (including uncle proposals) exceeds the wire-derived budget,
+    /// capped at [`MAX_UNCOMPRESSED_LEN`]. All other protocols return
+    /// [`Self::default_decoded_payload_limit`].
+    pub fn decoded_payload_limit(&self, consensus: &Consensus) -> usize {
+        let default = self.default_decoded_payload_limit();
+        let consensus_limit = match self {
+            SupportProtocols::Sync => max_send_block_payload(consensus),
+            _ => default,
+        };
+        clamp_decoded_payload_limit(consensus_limit.max(default), self.max_frame_length())
+    }
+
     /// Builder with service handle
     // a helper fn to build `ProtocolMeta`
     pub fn build_meta_with_service_handle<
@@ -157,4 +191,25 @@ impl From<SupportProtocols> for MetaBuilder {
                 )
             })
     }
+}
+
+/// Upper bound for a serialized consensus-valid `packed::Block`, including
+/// uncle proposal IDs which `Consensus::max_block_bytes` excludes.
+fn max_block_serialized_bytes(consensus: &Consensus) -> u64 {
+    let uncle_proposals = (consensus.max_uncles_num() as u64)
+        .saturating_mul(consensus.max_block_proposals_limit())
+        .saturating_mul(packed::ProposalShortId::serialized_size() as u64);
+    consensus.max_block_bytes().saturating_add(uncle_proposals)
+}
+
+/// Upper bound for a serialized Sync `SendBlock` message carrying one valid block.
+fn max_send_block_payload(consensus: &Consensus) -> usize {
+    let block = packed::Block::default();
+    let block_len = block.as_slice().len();
+    let message = packed::SyncMessage::new_builder()
+        .set(packed::SendBlock::new_builder().block(block).build())
+        .build();
+    let envelope = message.as_slice().len().saturating_sub(block_len);
+    let limit = max_block_serialized_bytes(consensus).saturating_add(envelope as u64);
+    usize::try_from(limit).unwrap_or(usize::MAX)
 }

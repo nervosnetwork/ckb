@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.2](https://github.com/nervosnetwork/ckb/compare/ckb-systemtime-v1.1.1...ckb-systemtime-v1.1.2) - 2026-12-28
+
+### Fixed
+
+- use saturating arithmetic when converting system time to millis (by @eval-exec)
+
+### Contributors
+
+- @eval-exec
+
 ## [1.1.1](https://github.com/nervosnetwork/ckb/compare/ckb-systemtime-v1.1.0...ckb-systemtime-v1.1.1) - 2026-06-08
 
 ### Changed

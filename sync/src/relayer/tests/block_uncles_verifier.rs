@@ -46,3 +46,20 @@ fn test_ok() {
         Status::ok(),
     );
 }
+
+#[test]
+fn test_unmatched_proposals_hash() {
+    let (block, uncles) = build_compact_block_with_uncles();
+    let tampered = uncles[0]
+        .data()
+        .as_builder()
+        .proposals(vec![ckb_types::packed::ProposalShortId::new([1u8; 10])].pack())
+        .build()
+        .into_view();
+    assert_eq!(tampered.hash(), uncles[0].hash());
+
+    assert_eq!(
+        BlockUnclesVerifier::verify(&block, &[0], &[tampered]),
+        StatusCode::BlockUnclesAreUnmatchedWithPendingCompactBlock.into(),
+    );
+}

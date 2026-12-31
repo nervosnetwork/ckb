@@ -1,4 +1,5 @@
 use crate::IoHandler;
+use axum::extract::DefaultBodyLimit;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Extension, Router};
@@ -61,6 +62,7 @@ impl RpcServer {
             config.listen_address.to_owned(),
             handler.clone(),
             false,
+            config.max_request_body_size,
         )
         .inspect(|&local_addr| {
             info!("Listen HTTP RPCServer on address: {}", local_addr);
@@ -68,10 +70,16 @@ impl RpcServer {
         .unwrap();
 
         let ws_address = if let Some(addr) = config.ws_listen_address {
-            let local_addr =
-                Self::start_server(&rpc, addr, handler.clone(), true).inspect(|&addr| {
-                    info!("Listen WebSocket RPCServer on address: {}", addr);
-                });
+            let local_addr = Self::start_server(
+                &rpc,
+                addr,
+                handler.clone(),
+                true,
+                config.max_request_body_size,
+            )
+            .inspect(|&addr| {
+                info!("Listen WebSocket RPCServer on address: {}", addr);
+            });
             local_addr.ok()
         } else {
             None
@@ -99,8 +107,9 @@ impl RpcServer {
         address: String,
         handler: Handle,
         enable_websocket: bool,
+        max_request_body_size: usize,
     ) -> Result<SocketAddr, AnyError> {
-        let app = rpc_router(Arc::clone(rpc), enable_websocket);
+        let app = rpc_router(Arc::clone(rpc), enable_websocket, max_request_body_size);
 
         let (tx_addr, rx_addr) = tokio::sync::oneshot::channel::<SocketAddr>();
 
@@ -166,7 +175,7 @@ impl RpcServer {
     }
 }
 
-fn rpc_router(rpc: Arc<IoHandler>, enable_websocket: bool) -> Router {
+fn rpc_router(rpc: Arc<IoHandler>, enable_websocket: bool, max_request_body_size: usize) -> Router {
     let stream_config = StreamServerConfig::default()
         .with_keep_alive(true)
         .with_pipeline_size(4)
@@ -182,6 +191,7 @@ fn rpc_router(rpc: Arc<IoHandler>, enable_websocket: bool) -> Router {
         .route("/", method_router.clone())
         .route("/{*path}", method_router)
         .route("/ping", get(ping_handler))
+        .layer(DefaultBodyLimit::max(max_request_body_size))
         .layer(Extension(rpc))
         .layer(CorsLayer::permissive())
         .layer(TimeoutLayer::with_status_code(
@@ -216,8 +226,12 @@ where
 #[cfg(feature = "simulation")]
 impl RpcServer {
     /// Builds the production HTTP/WebSocket router for a simulated listener.
-    pub fn simulation_http_router(rpc: Arc<IoHandler>, enable_websocket: bool) -> Router {
-        rpc_router(rpc, enable_websocket)
+    pub fn simulation_http_router(
+        rpc: Arc<IoHandler>,
+        enable_websocket: bool,
+        max_request_body_size: usize,
+    ) -> Router {
+        rpc_router(rpc, enable_websocket, max_request_body_size)
     }
 
     /// Serves one simulated TCP connection using the production RPC stream handler.

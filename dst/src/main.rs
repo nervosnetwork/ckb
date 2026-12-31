@@ -1742,6 +1742,7 @@ async fn node(config: NodeConfig) -> Result<()> {
     let rpc_network = network.clone();
     let rpc_controller = controller.clone();
     let rpc_dir = indexer_dir.clone();
+    let max_request_body_size = rpc_config.max_request_body_size;
     let build_rpc = move || {
         let mut rpc_builder = ckb_rpc::ServiceBuilder::new(&rpc_config)
             .enable_chain(rpc_shared.shared().clone())
@@ -1810,6 +1811,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                 protocol_trace.clone(),
             )),
             websocket_mode,
+            max_request_body_size,
         );
         http_available.store(true, Ordering::Release);
         Some(tokio::spawn(async move {

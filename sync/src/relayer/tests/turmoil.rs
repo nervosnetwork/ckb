@@ -1217,12 +1217,12 @@ fn relay_retries_failed_send_at_virtual_timeout() {
 }
 
 #[test]
-fn relay_marks_tx_known_when_pool_queue_is_closed() {
+fn relay_retries_tx_when_pool_queue_is_closed() {
     check_relay_when_pool_unavailable(false);
 }
 
 #[test]
-fn relay_marks_tx_known_when_pool_queue_is_full() {
+fn relay_retries_tx_when_pool_queue_is_full() {
     check_relay_when_pool_unavailable(true);
 }
 
@@ -1238,7 +1238,7 @@ fn check_relay_when_pool_unavailable(full: bool) {
     if full {
         let pool = relayer.shared().shared().tx_pool_controller();
         let mut count = 0;
-        while pool.notify_txs(Vec::new()).is_ok() {
+        while pool.notify_local_txs(Vec::new()).is_ok() {
             count += 1;
             assert!(count < 10_000, "queue did not fill");
         }
@@ -1296,6 +1296,7 @@ fn check_relay_when_pool_unavailable(full: bool) {
             "unexpected queue error: {error}"
         );
 
+        context.set_connected_peers(vec![peer]);
         relayer.connected(Arc::clone(&protocol), peer, "3").await;
         relayer
             .received(Arc::clone(&protocol), peer, announcement.clone())
@@ -1311,7 +1312,7 @@ fn check_relay_when_pool_unavailable(full: bool) {
         relayer
             .received(Arc::clone(&protocol), peer, response)
             .await;
-        assert!(relayer.shared().state().already_known_tx(&hash));
+        assert!(!relayer.shared().state().already_known_tx(&hash));
         assert!(
             relayer
                 .shared()
@@ -1322,28 +1323,9 @@ fn check_relay_when_pool_unavailable(full: bool) {
         );
 
         relayer
-            .received(Arc::clone(&protocol), peer, announcement.clone())
-            .await;
-        tokio::time::sleep(Duration::from_secs(31)).await;
-        relayer
-            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
-            .await;
-        assert!(receiver.try_recv().is_err(), "reannouncement is ignored");
-
-        // Clearing the marker permits a later announcement to enqueue a new
-        // request; it does not automatically restore the lost request.
-        relayer.shared().state().remove_from_known_txs(&hash);
-        relayer
-            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
-            .await;
-        assert!(
-            receiver.try_recv().is_err(),
-            "clearing the known marker alone must not create a request"
-        );
-        relayer
             .received(Arc::clone(&protocol), peer, announcement)
             .await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_secs(31)).await;
         relayer
             .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
             .await;

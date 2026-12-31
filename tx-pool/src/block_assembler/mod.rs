@@ -7,7 +7,7 @@ mod process;
 mod tests;
 
 use crate::component::entry::TxEntry;
-use crate::error::BlockAssemblerError;
+use crate::error::{BlockAssemblerError, Reject};
 pub use candidate_uncles::CandidateUncles;
 use ckb_app_config::BlockAssemblerConfig;
 use ckb_dao::DaoCalculator;
@@ -17,15 +17,20 @@ use ckb_jsonrpc_types::{
 };
 use ckb_logger::{debug, error, trace};
 use ckb_reward_calculator::RewardCalculator;
+use ckb_script::TxVerifyEnv;
 use ckb_snapshot::Snapshot;
 use ckb_store::ChainStore;
 use ckb_systemtime::unix_time_as_millis;
+use ckb_traits::{HeaderFields, HeaderFieldsProvider};
 use ckb_types::{
     bytes,
     core::{
-        BlockNumber, Capacity, Cycle, EpochExt, EpochNumberWithFraction, ScriptHashType,
-        TransactionBuilder, TransactionView, UncleBlockView, Version,
-        cell::{OverlayCellChecker, TransactionsChecker},
+        BlockNumber, Capacity, Cycle, EpochExt, EpochNumberWithFraction, HeaderBuilder, HeaderView,
+        ScriptHashType, TransactionBuilder, TransactionInfo, TransactionView, UncleBlockView,
+        Version,
+        cell::{
+            CellMetaBuilder, CellProvider, CellStatus, OverlayCellProvider, resolve_transaction,
+        },
     },
     packed::{
         self, Byte32, Bytes, CellInput, CellOutput, CellbaseWitness, OutPoint, ProposalShortId,
@@ -33,10 +38,11 @@ use ckb_types::{
     },
     prelude::*,
 };
+use ckb_verification::TimeRelativeTransactionVerifier;
 use http_body_util::Full;
 use hyper::{Method, Request, header::HeaderValue};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -59,7 +65,91 @@ use crate::TxPool;
 pub(crate) use process::process;
 
 type FailedTxs = (ProposalShortId, Option<OutPoint>);
-type CalcDaoResult = Result<(Byte32, Vec<TxEntry>, Vec<FailedTxs>), AnyError>;
+type PrepareTxsAndDaoResult = Result<(Byte32, Vec<TxEntry>, Vec<FailedTxs>), AnyError>;
+
+/// The transactions accepted into a block template so far, whose outputs the following
+/// transactions of the template can spend.
+///
+/// Like `BlockCellProvider` in block verification, the outputs carry the transaction info of
+/// the candidate block, so `since` and cellbase maturity of a transaction spending them are
+/// checked against the candidate block instead of being treated as immature.
+struct TemplateTxs {
+    candidate: HeaderView,
+    txs: HashMap<Byte32, (TransactionView, usize)>,
+}
+
+impl TemplateTxs {
+    fn new(candidate: HeaderView) -> Self {
+        Self {
+            candidate,
+            txs: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, tx: TransactionView) {
+        // The cellbase is the first transaction of the block.
+        let index = self.txs.len() + 1;
+        self.txs.insert(tx.hash(), (tx, index));
+    }
+}
+
+impl CellProvider for TemplateTxs {
+    fn cell(&self, out_point: &OutPoint, _eager_load: bool) -> CellStatus {
+        let Some((tx, index)) = self.txs.get(&out_point.tx_hash()) else {
+            return CellStatus::Unknown;
+        };
+        let output_index: usize = out_point.index().into();
+        match (
+            tx.outputs().get(output_index),
+            tx.outputs_data().get(output_index),
+        ) {
+            (Some(output), Some(data)) => CellStatus::live_cell(
+                CellMetaBuilder::from_cell_output(output, data.raw_data())
+                    .out_point(out_point.to_owned())
+                    .transaction_info(TransactionInfo {
+                        block_number: self.candidate.number(),
+                        block_epoch: self.candidate.epoch(),
+                        block_hash: self.candidate.hash(),
+                        index: *index,
+                    })
+                    .build(),
+            ),
+            _ => CellStatus::Unknown,
+        }
+    }
+}
+
+/// Header fields of the chain, with the candidate block on top of the tip.
+///
+/// Relative timestamp `since` of an input created in the candidate block looks up the header of
+/// the candidate block, which is not in the store.
+struct CandidateHeaderFields<'a> {
+    snapshot: &'a Snapshot,
+    candidate: &'a HeaderView,
+}
+
+impl HeaderFieldsProvider for CandidateHeaderFields<'_> {
+    fn get_header_fields(&self, hash: &Byte32) -> Option<HeaderFields> {
+        if hash != &self.candidate.hash() {
+            return self.snapshot.get_header_fields(hash);
+        }
+        // The timestamp of the candidate block is not known yet, but a valid one is greater than
+        // the median time of the tip. Any such timestamp gives the same result for the relative
+        // timestamp `since` of an input created in the candidate block, so the smallest is used.
+        let median_time_block_count = self.snapshot.consensus().median_time_block_count();
+        let timestamp = self
+            .snapshot
+            .block_median_time(&self.candidate.parent_hash(), median_time_block_count)?
+            .saturating_add(1);
+        Some(HeaderFields {
+            hash: self.candidate.hash(),
+            number: self.candidate.number(),
+            epoch: self.candidate.epoch(),
+            timestamp,
+            parent_hash: self.candidate.parent_hash(),
+        })
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct TemplateSize {
@@ -138,8 +228,8 @@ impl BlockAssembler {
             Self::basic_block_size(cellbase.data(), &[], iter::empty(), extension.clone());
 
         let (dao, _checked_txs, _failed_txs) =
-            Self::calc_dao(&snapshot, &current_epoch, cellbase.clone(), vec![])
-                .expect("calc_dao for BlockAssembler initial");
+            Self::prepare_txs_and_dao(&snapshot, &current_epoch, cellbase.clone(), vec![])
+                .expect("prepare_txs_and_dao for BlockAssembler initial");
 
         let work_id = AtomicU64::new(0);
 
@@ -221,7 +311,7 @@ impl BlockAssembler {
         };
 
         let proposals_size = proposals.len() * ProposalShortId::serialized_size();
-        let (dao, checked_txs, failed_txs) = Self::calc_dao(
+        let (dao, checked_txs, failed_txs) = Self::prepare_txs_and_dao(
             &current.snapshot,
             &current.epoch,
             current_template.cellbase.clone(),
@@ -235,6 +325,9 @@ impl BlockAssembler {
                 // Therefore, we don't handle it actively—instead,
                 // we wait for the ancestor to be re-proposed or
                 // to be removed on timeout.
+                // A transaction can't be committed in this block yet if its `since` or
+                // cellbase maturity is not satisfied (out_point is None). It stays in the pool,
+                // and is packaged into a later block.
                 debug!(
                     "Committing tx {} resolving check failed, out_point {:?}",
                     id, out_point
@@ -292,7 +385,7 @@ impl BlockAssembler {
             Self::basic_block_size(cellbase.data(), &uncles, iter::empty(), extension.clone());
 
         let (dao, _checked_txs, _failed_txs) =
-            Self::calc_dao(&snapshot, &current_epoch, cellbase.clone(), vec![])?;
+            Self::prepare_txs_and_dao(&snapshot, &current_epoch, cellbase.clone(), vec![])?;
 
         builder
             .transactions(vec![])
@@ -453,7 +546,7 @@ impl BlockAssembler {
             txs
         };
 
-        if let Ok((dao, checked_txs, _failed_txs)) = Self::calc_dao(
+        if let Ok((dao, checked_txs, _failed_txs)) = Self::prepare_txs_and_dao(
             &current.snapshot,
             &current.epoch,
             current_template.cellbase.clone(),
@@ -632,48 +725,14 @@ impl BlockAssembler {
         })
     }
 
-    fn calc_dao(
-        snapshot: &Snapshot,
+    fn prepare_txs_and_dao(
+        snapshot: &Arc<Snapshot>,
         current_epoch: &EpochExt,
         cellbase: TransactionView,
         entries: Vec<TxEntry>,
-    ) -> CalcDaoResult {
-        let tip_header = snapshot.tip_header();
-        let consensus = snapshot.consensus();
-        let mut seen_inputs = HashSet::new();
-        let mut transactions_checker = TransactionsChecker::new(iter::once(&cellbase));
-
-        let mut checked_failed_txs = vec![];
-        let checked_entries: Vec<_> = block_in_place(|| {
-            entries
-                .into_iter()
-                .filter_map(|entry| {
-                    let overlay_cell_checker =
-                        OverlayCellChecker::new(&transactions_checker, snapshot);
-                    if let Err(err) =
-                        entry
-                            .rtx
-                            .check(&mut seen_inputs, &overlay_cell_checker, snapshot)
-                    {
-                        error!(
-                            "Resolving transactions while building block template, \
-                             tip_number: {}, tip_hash: {}, tx_hash: {}, error: {:?}",
-                            tip_header.number(),
-                            tip_header.hash(),
-                            entry.transaction().hash(),
-                            err
-                        );
-                        // Returning the out_point makes debugging easier and provides better logs.
-                        checked_failed_txs
-                            .push((entry.proposal_short_id(), err.out_point().cloned()));
-                        None
-                    } else {
-                        transactions_checker.insert(entry.transaction());
-                        Some(entry)
-                    }
-                })
-                .collect()
-        });
+    ) -> PrepareTxsAndDaoResult {
+        let (checked_entries, failed_txs) =
+            block_in_place(|| Self::prepare_txs(snapshot, current_epoch, entries));
 
         let dummy_cellbase_entry = TxEntry::dummy_resolve(cellbase, 0, Capacity::zero(), 0);
         let entries_iter = iter::once(&dummy_cellbase_entry)
@@ -681,10 +740,94 @@ impl BlockAssembler {
             .map(|entry| entry.rtx.as_ref());
 
         // Generate DAO fields here
-        let dao = DaoCalculator::new(consensus, &snapshot.borrow_as_data_loader())
-            .dao_field_with_current_epoch(entries_iter, tip_header, current_epoch)?;
+        let dao = DaoCalculator::new(snapshot.consensus(), &snapshot.borrow_as_data_loader())
+            .dao_field_with_current_epoch(entries_iter, snapshot.tip_header(), current_epoch)?;
 
-        Ok((dao, checked_entries, checked_failed_txs))
+        Ok((dao, checked_entries, failed_txs))
+    }
+
+    /// Selects the entries that can be committed in the candidate block, in their order.
+    ///
+    /// The entries are resolved when they enter the pool, and the chain may have changed since:
+    /// after a reorg, an input may have been committed again in a different block. So each
+    /// entry is resolved again against the chain and the entries accepted before it, and its
+    /// time relative constraints (`since` and cellbase maturity) are verified for the candidate
+    /// block. An entry that fails either check is left out of this template only, together with
+    /// the entries spending its outputs, and stays in the pool. The accepted entries carry the
+    /// new resolved transactions, which the DAO field is calculated from.
+    pub(crate) fn prepare_txs(
+        snapshot: &Arc<Snapshot>,
+        current_epoch: &EpochExt,
+        entries: Vec<TxEntry>,
+    ) -> (Vec<TxEntry>, Vec<FailedTxs>) {
+        let tip_header = snapshot.tip_header();
+        let candidate_number = tip_header.number().saturating_add(1);
+        let consensus = snapshot.cloned_consensus();
+        let candidate_header = HeaderBuilder::default()
+            .number(candidate_number)
+            .epoch(current_epoch.number_with_fraction(candidate_number))
+            .parent_hash(tip_header.hash())
+            .build();
+        let tx_env = Arc::new(TxVerifyEnv::new_commit(&candidate_header));
+
+        let mut seen_inputs = HashSet::new();
+        let mut template_txs = TemplateTxs::new(candidate_header.clone());
+        let mut checked_entries = Vec::with_capacity(entries.len());
+        let mut failed_txs = vec![];
+        for mut entry in entries {
+            let cell_provider = OverlayCellProvider::new(&template_txs, snapshot.as_ref());
+            let rtx = match resolve_transaction(
+                entry.transaction().clone(),
+                &mut seen_inputs,
+                &cell_provider,
+                snapshot.as_ref(),
+            ) {
+                Ok(rtx) => Arc::new(rtx),
+                Err(err) => {
+                    error!(
+                        "Resolving transactions while building block template, \
+                         tip_number: {}, tip_hash: {}, tx_hash: {}, error: {:?}",
+                        tip_header.number(),
+                        tip_header.hash(),
+                        entry.transaction().hash(),
+                        err
+                    );
+                    // Returning the out_point makes debugging easier and provides better logs.
+                    failed_txs.push((entry.proposal_short_id(), err.out_point().cloned()));
+                    continue;
+                }
+            };
+            let header_fields = CandidateHeaderFields {
+                snapshot: snapshot.as_ref(),
+                candidate: &candidate_header,
+            };
+            if let Err(reject) = TimeRelativeTransactionVerifier::new(
+                Arc::clone(&rtx),
+                Arc::clone(&consensus),
+                header_fields,
+                Arc::clone(&tx_env),
+            )
+            .verify()
+            .map_err(Reject::Verification)
+            {
+                debug!(
+                    "Skip tx {} for block template {}, reason: {}",
+                    entry.transaction().hash(),
+                    candidate_number,
+                    reject
+                );
+                // The inputs are not spent by this template.
+                for out_point in rtx.transaction.input_pts_iter() {
+                    seen_inputs.remove(&out_point);
+                }
+                failed_txs.push((entry.proposal_short_id(), None));
+                continue;
+            }
+            template_txs.insert(rtx.transaction.clone());
+            entry.rtx = rtx;
+            checked_entries.push(entry);
+        }
+        (checked_entries, failed_txs)
     }
 
     pub(crate) async fn notify(&self) {

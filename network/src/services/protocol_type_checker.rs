@@ -8,7 +8,10 @@
 /// 2. feeler: only open feeler protocol is open.
 ///
 /// Other protocols will be closed after a timeout.
-use crate::{NetworkState, Peer, ProtocolId, SupportProtocols, network::disconnect_with_message};
+use crate::{
+    NetworkState, Peer, ProtocolId, SupportProtocols,
+    network::{DIAL_HANG_TIMEOUT, disconnect_session, disconnect_with_message},
+};
 use ckb_logger::debug;
 use ckb_systemtime::Duration;
 use futures::{Future, StreamExt};
@@ -79,8 +82,16 @@ impl ProtocolTypeCheckerService {
     }
 
     pub(crate) fn check_protocol_type(&self) {
+        let now = crate::monotonic_now();
+        self.network_state
+            .prune_expired_pending_feelers(now, DIAL_HANG_TIMEOUT);
         self.network_state.with_peer_registry(|reg| {
-            let now = crate::monotonic_now();
+            for session_id in reg.expired_feeler_sessions(now, TIMEOUT) {
+                debug!("Close expired feeler session {:?}", session_id);
+                if let Err(err) = disconnect_session(&self.p2p_control, session_id) {
+                    debug!("Disconnect failed {session_id:?}, error: {err:?}");
+                }
+            }
             for (session_id, peer) in reg.peers() {
                 // skip just connected peers
                 if now.saturating_duration_since(peer.connected_time) < TIMEOUT {

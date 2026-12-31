@@ -603,11 +603,7 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) -> Option<Duratio
             for hash in &follower_hashes {
                 pending.insert(
                     hash.clone(),
-                    (
-                        packed::CompactBlock::new_builder().build(),
-                        Default::default(),
-                        ckb_systemtime::unix_time_as_millis(),
-                    ),
+                    (Default::default(), ckb_systemtime::unix_time_as_millis()),
                 );
             }
         }

@@ -62,16 +62,19 @@ impl<'a> GetTransactionsProcess<'a> {
 
             let fetch_txs_with_cycles = tx_pool.fetch_txs_with_cycles(tx_hashes_set).await;
 
-            if let Err(e) = fetch_txs_with_cycles {
-                debug_target!(
-                    crate::LOG_TARGET_RELAY,
-                    "relayer tx_pool_controller send fetch_txs_with_cycles error: {:?}",
-                    e,
-                );
-                return Status::ok();
+            let fetch_txs_with_cycles = match fetch_txs_with_cycles {
+                Ok(fetch_txs_with_cycles) => fetch_txs_with_cycles,
+                Err(e) => {
+                    debug_target!(
+                        crate::LOG_TARGET_RELAY,
+                        "relayer tx_pool_controller send fetch_txs_with_cycles error: {:?}",
+                        e,
+                    );
+                    return Status::ok();
+                }
             };
 
-            let fetched = fetch_txs_with_cycles.unwrap();
+            let fetched = fetch_txs_with_cycles;
             // The pool accepts a HashSet, so its result order is unspecified.
             // Fix it only for seeded simulation before splitting reply batches.
             #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]

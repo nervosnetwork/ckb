@@ -32,6 +32,15 @@ pub struct Net {
 
 impl Net {
     pub fn new(spec_name: &str, consensus: &Consensus, protocols: Vec<SupportProtocols>) -> Self {
+        Self::new_with_max_frame_lengths(spec_name, consensus, protocols, HashMap::new())
+    }
+
+    pub fn new_with_max_frame_lengths(
+        spec_name: &str,
+        consensus: &Consensus,
+        protocols: Vec<SupportProtocols>,
+        max_frame_lengths: HashMap<ProtocolId, usize>,
+    ) -> Self {
         assert!(
             !protocols.is_empty(),
             "Net cannot initialize with empty protocols"
@@ -58,11 +67,28 @@ impl Net {
         let ckb_protocols = protocols
             .iter()
             .map(|protocol| {
-                CKBProtocol::new_with_support_protocol(
-                    protocol.to_owned(),
-                    Box::new(protocol_handler.clone()),
-                    Arc::clone(&network_state),
-                )
+                if let Some(&max_frame_length) = max_frame_lengths.get(&protocol.protocol_id()) {
+                    let protocol_name = protocol
+                        .name()
+                        .strip_prefix("/ckb/")
+                        .expect("SupportProtocols name starts with /ckb/")
+                        .to_owned();
+                    CKBProtocol::new(
+                        protocol_name,
+                        protocol.protocol_id(),
+                        &protocol.support_versions(),
+                        max_frame_length,
+                        Box::new(protocol_handler.clone()),
+                        Arc::clone(&network_state),
+                    )
+                } else {
+                    CKBProtocol::new_with_support_protocol(
+                        protocol.to_owned(),
+                        Box::new(protocol_handler.clone()),
+                        Arc::clone(&network_state),
+                    )
+                    .with_decoded_payload_limit(protocol.decoded_payload_limit(consensus))
+                }
             })
             .collect();
         let (async_handle, _handle_recv, async_runtime) = new_global_runtime(Some(2));

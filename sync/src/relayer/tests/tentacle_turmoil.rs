@@ -527,7 +527,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                     turmoil::hold("leader", "follower");
                     mixed_stage(format_args!("hold-relay"));
                 }
-                shared.shared().tx_pool_controller().notify_txs_async(vec![transaction.clone().unwrap()]).await.unwrap();
+                shared.shared().tx_pool_controller().notify_local_txs(vec![transaction.clone().unwrap()]).unwrap();
                 if let Some(plan) = delays {
                     tokio::time::sleep(Duration::from_millis(plan.relay_ms)).await;
                     relay_released.store(true, Ordering::Release);

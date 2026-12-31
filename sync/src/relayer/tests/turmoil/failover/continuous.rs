@@ -259,7 +259,7 @@ async fn serve_rounds(
         node.send(peer, &mut socket, 2, count).await;
         if count > 0 {
             let pool = node.sync.shared().shared().tx_pool_controller();
-            pool.notify_txs_async(vec![round.tx.clone()]).await.unwrap();
+            pool.notify_local_txs(vec![round.tx.clone()]).unwrap();
             end.announce().await;
             end.send_one(peer, &mut socket).await?;
             end.respond(peer, &mut socket).await?;

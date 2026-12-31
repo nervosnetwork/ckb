@@ -49,10 +49,11 @@ impl PeerStore {
     /// this method will assume peer is connected, which implies address is "verified".
     pub fn add_connected_peer(&mut self, addr: Multiaddr, session_type: SessionType) {
         let now_ms = ckb_systemtime::unix_time_as_millis();
-        match self
-            .connected_peers
-            .entry(extract_peer_id(&addr).expect("connected addr should have peer id"))
-        {
+        let Some(peer_id) = extract_peer_id(&addr) else {
+            ckb_logger::warn!("ignore connected peer without peer id, addr: {}", addr);
+            return;
+        };
+        match self.connected_peers.entry(peer_id) {
             Entry::Occupied(mut entry) => {
                 let peer = entry.get_mut();
                 peer.connected_addr = addr;
@@ -220,18 +221,21 @@ impl PeerStore {
     {
         // Get info:
         // 1. Not already connected
-        // 2. Not already tried in a minute
-        // 3. Not connected within 3 days
+        // 2. Not banned
+        // 3. Not already tried in a minute
+        // 4. Not connected within 3 days
 
         let now_ms = ckb_systemtime::unix_time_as_millis();
         let addr_expired_ms = now_ms.saturating_sub(ADDR_TRY_TIMEOUT_MS);
         let peers = &self.connected_peers;
+        let ban_list = &self.ban_list;
 
         let filter = |peer_addr: &AddrInfo| {
             filter(peer_addr)
                 && extract_peer_id(&peer_addr.addr)
                     .map(|peer_id| !peers.contains_key(&peer_id))
                     .unwrap_or_default()
+                && !ban_list.is_addr_banned(&peer_addr.addr)
                 && !peer_addr.tried_in_last_minute(now_ms)
                 && !peer_addr.connected(|t| t > addr_expired_ms)
         };
@@ -284,11 +288,24 @@ impl PeerStore {
 
     /// Ban an addr
     pub(crate) fn ban_addr(&mut self, addr: &Multiaddr, timeout_ms: u64, ban_reason: String) {
-        if let Some(addr) = multiaddr_to_socketaddr(addr) {
-            let network = ip_to_network(addr.ip());
+        let base = base_addr(addr);
+        if let Some(socket_addr) =
+            multiaddr_to_socketaddr(&base).or_else(|| multiaddr_to_socketaddr(addr))
+        {
+            let network = ip_to_network(socket_addr.ip().to_canonical());
             self.ban_network(network, timeout_ms, ban_reason)
         }
         self.addr_manager.remove(addr);
+    }
+
+    /// Remove persisted entries that violate the canonical single-endpoint remote
+    /// address grammar (DNS, protocol fusion, zero port) without discarding valid
+    /// local or LAN peers.
+    pub(crate) fn retain_canonical_addrs(&mut self) {
+        self.addr_manager
+            .retain(|info| crate::protocols::is_allowed_remote_addr(&info.addr, false));
+        self.anchors
+            .retain(|addr| crate::protocols::is_allowed_remote_addr(addr, false));
     }
 
     pub(crate) fn ban_network(&mut self, network: IpNetwork, timeout_ms: u64, ban_reason: String) {

@@ -31,6 +31,15 @@ impl BlockUnclesVerifier {
                 return StatusCode::BlockUnclesAreUnmatchedWithPendingCompactBlock
                     .with_context(format!("Expected({expected_id}) != actual({hash})"));
             }
+            let proposals_hash = uncle.data().as_reader().calc_proposals_hash();
+            let expected_proposals_hash = uncle.data().header().raw().proposals_hash();
+            if proposals_hash != expected_proposals_hash {
+                return StatusCode::BlockUnclesAreUnmatchedWithPendingCompactBlock.with_context(
+                    format!(
+                        "Uncle({hash}) proposals_hash mismatch: expected({expected_proposals_hash}) != actual({proposals_hash})"
+                    ),
+                );
+            }
         }
 
         Status::ok()

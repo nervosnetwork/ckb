@@ -34,11 +34,11 @@ async fn async_network_controller_calls_fail_fast_when_channel_is_full() {
     assert!(
         controller
             .sender
-            .try_send(Message::NotifyTxs(Notify::new(Vec::new())))
+            .try_send(Message::NotifyTxs(Notify::new((Vec::new(), None))))
             .is_ok()
     );
 
-    assert_fast_error(controller.notify_txs_async(Vec::new())).await;
+    assert_fast_error(controller.notify_remote_txs_async(Vec::new(), 1.into())).await;
     assert_fast_error(controller.fresh_proposals_filter(Vec::new())).await;
     assert_fast_error(controller.fetch_txs(HashSet::new())).await;
     assert_fast_error(controller.fetch_txs_with_cycles(HashSet::new())).await;

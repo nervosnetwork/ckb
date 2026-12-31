@@ -374,7 +374,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
             _ = chain_notification.changed(), if !observe_tip && transaction.is_some() && !transaction_sent => {
                 let mut transactions = vec![transaction.clone().unwrap()];
                 transactions.extend(extra_transaction.clone());
-                shared.shared().tx_pool_controller().notify_txs_async(transactions).await.unwrap();
+                shared.shared().tx_pool_controller().notify_local_txs(transactions).unwrap();
                 transaction_sent = true;
             }
             frame = async {
