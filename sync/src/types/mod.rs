@@ -1558,6 +1558,19 @@ impl SyncState {
         self.inflight_blocks.write()
     }
 
+    pub(crate) fn insert_inflight_block(&self, peer: PeerIndex, block: BlockNumberAndHash) -> bool {
+        // Hold the lock across the check and insert. Disconnect removes the peer
+        // first, then takes this lock to clear any requests that won the race.
+        let mut inflight = self.write_inflight_blocks();
+        let sync_connected = self.peers().state.get(&peer).is_some_and(|state| {
+            !matches!(
+                state.chain_sync.headers_sync_state,
+                HeadersSyncState::Initialized
+            )
+        });
+        sync_connected && inflight.insert(peer, block)
+    }
+
     pub fn take_relay_tx_verify_results(&self, limit: usize) -> Vec<TxVerificationResult> {
         let results = self.tx_relay_receiver.try_iter().take(limit).collect();
         self.update_relay_tx_verify_result_queue_size();
@@ -1995,6 +2008,7 @@ impl SyncState {
     // TODO: record peer's connection duration (disconnect time - connect established time)
     // and report peer's connection duration to ckb_metrics
     pub fn disconnected(&self, pi: PeerIndex) {
+        self.peers().disconnected(pi);
         let removed_inflight_blocks_count = self.write_inflight_blocks().remove_by_peer(pi);
         if removed_inflight_blocks_count > 0 {
             debug!(
@@ -2002,7 +2016,6 @@ impl SyncState {
                 pi, removed_inflight_blocks_count
             )
         }
-        self.peers().disconnected(pi);
     }
 }
 

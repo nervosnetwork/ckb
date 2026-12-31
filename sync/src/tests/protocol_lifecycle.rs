@@ -1,9 +1,12 @@
-use super::util::build_chain;
-use crate::types::{ActiveChain, Peers};
+use super::util::{build_chain, inherit_block};
+use crate::synchronizer::BlockFetcher;
+use crate::types::{ActiveChain, IBDState, Peers};
 use ckb_network::PeerIndex;
 use ckb_shared::types::HeaderIndex;
 use ckb_types::{BlockNumberAndHash, U256, packed::Byte32};
-use std::sync::atomic::Ordering::Acquire;
+use ckb_util::RwLockReadGuard;
+use std::sync::{Arc, atomic::Ordering::Acquire};
+use std::thread;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -73,6 +76,74 @@ fn disconnect_releases_only_the_departing_peers_downloads() {
     state.disconnected(b);
     assert_eq!(state.read_inflight_blocks().total_inflight_count(), 0);
     assert_eq!(peers.n_protected_outbound_peers.load(Acquire), 0);
+}
+
+#[test]
+fn stale_fetch_cannot_reinsert_inflight_block_after_disconnect() {
+    let (shared, _) = build_chain(0);
+    let state = shared.state();
+    let [peer, next_peer] = [1, 2].map(PeerIndex::from);
+    let block: BlockNumberAndHash = (2, Byte32::from([2; 32])).into();
+    state.peers().sync_connected(peer, true, false, true);
+    assert!(state.insert_inflight_block(peer, block.clone()));
+
+    // A fetch selected this block before disconnect and resumes after cleanup.
+    state.disconnected(peer);
+    assert_eq!(state.read_inflight_blocks().total_inflight_count(), 0);
+    assert!(!state.insert_inflight_block(peer, block.clone()));
+
+    // A late Relay callback can recreate the peer without a Sync connection.
+    state.peers().relay_connected(peer);
+    assert!(!state.insert_inflight_block(peer, block.clone()));
+    assert_eq!(state.read_inflight_blocks().total_inflight_count(), 0);
+
+    state.peers().sync_connected(next_peer, true, false, true);
+    assert!(state.insert_inflight_block(next_peer, block));
+}
+
+#[test]
+fn block_fetch_rechecks_peer_after_waiting_for_inflight_lock() {
+    let (shared, _) = build_chain(0);
+    let shared = Arc::new(shared);
+    let state = shared.state();
+    let peer = PeerIndex::from(1);
+    state.peers().sync_connected(peer, true, false, true);
+    let block = inherit_block(shared.shared(), &shared.active_chain().tip_header().hash()).build();
+    shared.insert_valid_header(peer, &block.header());
+
+    thread::scope(|scope| {
+        // Let the fetcher read its budget but stop it at the first write.
+        let guard = state.read_inflight_blocks();
+        let lock = RwLockReadGuard::rwlock(&guard);
+        let fetcher = BlockFetcher::new(Arc::clone(&shared), peer, IBDState::Out);
+        let fetch = scope.spawn(move || fetcher.fetch(1));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // parking_lot blocks new readers once a writer is waiting.
+        while lock.try_read().is_some() {
+            assert!(
+                !fetch.is_finished(),
+                "fetch exited before requesting the write lock"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "fetch did not reach inflight insertion"
+            );
+            thread::yield_now();
+        }
+
+        scope.spawn(|| state.disconnected(peer));
+        while state.peers().state.contains_key(&peer) {
+            assert!(
+                Instant::now() < deadline,
+                "disconnect did not remove the peer"
+            );
+            thread::yield_now();
+        }
+        drop(guard);
+        // Cleanup could hide a stale insertion, so check the outgoing batch too.
+        assert!(fetch.join().unwrap().unwrap().is_empty());
+    });
+    assert_eq!(state.read_inflight_blocks().total_inflight_count(), 0);
 }
 
 #[test]
