@@ -6,7 +6,7 @@ use ckb_types::{packed, prelude::*};
 use p2p::{
     multiaddr::{Multiaddr, Protocol},
     service::{ServiceAsyncControl, TargetSession},
-    utils::{TransportType, extract_peer_id, find_type},
+    utils::extract_peer_id,
 };
 
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
         SupportProtocols,
         hole_punching::{
             ADDRS_COUNT_LIMIT, HOLE_PUNCHING_INTERVAL, HolePunching, MAX_HOPS,
-            component::{forward_request, init_delivered},
+            component::{forward_request, init_delivered, is_traversal_addr_allowed},
             elapsed_millis,
             status::{Status, StatusCode},
         },
@@ -121,10 +121,13 @@ impl<'a> ConnectionRequestProcess<'a> {
             .get_peer(self.peer)
             .and_then(|peer| extract_peer_id(&peer.connected_addr));
         let expected_session_peer_id = content.route.last().unwrap_or(&content.from);
-        if authenticated_peer_id.as_ref() != Some(expected_session_peer_id) {
-            return StatusCode::InvalidFromPeerId
-                .with_context("the message route does not match the session peer id");
-        }
+        let relay_peer_id = match authenticated_peer_id {
+            Some(peer_id) if &peer_id == expected_session_peer_id => peer_id,
+            _ => {
+                return StatusCode::InvalidFromPeerId
+                    .with_context("the message route does not match the session peer id");
+            }
+        };
         if content.listen_addrs.len() > ADDRS_COUNT_LIMIT || content.listen_addrs.is_empty() {
             return StatusCode::InvalidListenAddrLen
                 .with_context("the listen address count is too large or empty");
@@ -135,6 +138,16 @@ impl<'a> ConnectionRequestProcess<'a> {
         }
         if content.route.len() > MAX_HOPS as usize {
             return StatusCode::InvalidRoute.with_context("the route length is too long");
+        }
+        // route.len() + max_hops is invariant under forwarding: a request
+        // starts with an empty route and at most MAX_HOPS remaining hops, and
+        // each forward appends one route entry while decrementing max_hops.
+        // A message violating this would make a forwarder append itself and
+        // exceed MAX_HOPS downstream, so the downstream peer would ban the
+        // forwarder instead of the original sender.
+        if content.route.len() + content.max_hops as usize > MAX_HOPS as usize {
+            return StatusCode::InvalidRoute
+                .with_context("the route length plus remaining hops exceeds MAX_HOPS");
         }
 
         let self_peer_id = self.protocol.network_state.local_peer_id().clone();
@@ -154,9 +167,19 @@ impl<'a> ConnectionRequestProcess<'a> {
         }
 
         if self_peer_id == content.to {
-            self.respond_delivered(content.from, &content.to, content.listen_addrs)
-                .await
+            self.respond_delivered(
+                content.from,
+                &content.to,
+                content.listen_addrs,
+                relay_peer_id,
+            )
+            .await
         } else if content.max_hops == 0u8 {
+            StatusCode::ReachedMaxHops.into()
+        } else if content.route.len() >= MAX_HOPS as usize {
+            // Unreachable after the invariant check above; keep a forwarder
+            // from emitting an over-limit route if that check regresses.
+            // `ReachedMaxHops` is 5xx, so an upstream honest peer is not banned.
             StatusCode::ReachedMaxHops.into()
         } else {
             self.forward_message(&self_peer_id, &content.to).await
@@ -168,6 +191,7 @@ impl<'a> ConnectionRequestProcess<'a> {
         from_peer_id: PeerId,
         to_peer_id: &PeerId,
         remote_listens: Vec<Multiaddr>,
+        relay_peer_id: PeerId,
     ) -> Status {
         if let Some((_, t)) = self.protocol.pending_delivered.get(&from_peer_id) {
             let now = unix_time_as_millis();
@@ -197,37 +221,41 @@ impl<'a> ConnectionRequestProcess<'a> {
                 packed::AddressVec::new_builder().extend(iter).build()
             }
         };
+        if listen_addrs.is_empty() {
+            return StatusCode::Ignore.with_context("local listen address is empty");
+        }
         let content = init_delivered(self.message, listen_addrs);
         let new_message = packed::HolePunchingMessage::new_builder()
             .set(content)
             .build()
             .as_bytes();
+        if new_message.len() > SupportProtocols::HolePunching.max_frame_length() {
+            return StatusCode::Ignore.with_context("delivered message exceeds frame limit");
+        }
         let proto_id = SupportProtocols::HolePunching.protocol_id();
 
+        let global_ip_only = self.protocol.global_ip_only;
         let remote_listens: Vec<Multiaddr> = remote_listens
             .into_iter()
-            .filter_map(|addr| match find_type(&addr) {
-                TransportType::Memory
-                | TransportType::Onion
-                | TransportType::Ws
-                | TransportType::Wss
-                | TransportType::Tls
-                | TransportType::QuicV1 => None,
-                TransportType::Tcp => {
-                    if addr
-                        .iter()
-                        .any(|p| matches!(p, Protocol::Ip4(_) | Protocol::Ip6(_)))
-                    {
-                        Some(addr)
-                    } else {
-                        None
-                    }
-                }
-            })
+            .filter(|addr| is_traversal_addr_allowed(addr, global_ip_only))
             .collect();
 
         if remote_listens.is_empty() {
             return StatusCode::Ignore.with_context("remote listen address is empty");
+        }
+
+        // Keep the state before acknowledging, the `ConnectionSync` that follows the
+        // `Delivered` response needs it. It is charged to the authenticated peer id of the
+        // relay, not to its session, so the share holds across reconnects.
+        let now = unix_time_as_millis();
+        if !self.protocol.pending_delivered.insert(
+            from_peer_id.clone(),
+            relay_peer_id,
+            remote_listens,
+            now,
+        ) {
+            return StatusCode::TooManyRequests
+                .with_context("the pending delivery state is full, do not acknowledge");
         }
 
         debug!(
@@ -240,13 +268,9 @@ impl<'a> ConnectionRequestProcess<'a> {
             .send_message_to(self.peer, proto_id, new_message)
             .await
         {
+            self.protocol.pending_delivered.remove(&from_peer_id);
             return StatusCode::ForwardError.with_context(error);
         }
-
-        let now = unix_time_as_millis();
-        self.protocol
-            .pending_delivered
-            .insert(from_peer_id, (remote_listens, now));
 
         Status::ok()
     }
@@ -257,6 +281,9 @@ impl<'a> ConnectionRequestProcess<'a> {
             .set(content)
             .build()
             .as_bytes();
+        if new_message.len() > SupportProtocols::HolePunching.max_frame_length() {
+            return StatusCode::Ignore.with_context("forwarded request exceeds frame limit");
+        }
         let proto_id = SupportProtocols::HolePunching.protocol_id();
 
         let target_sid = self
@@ -320,164 +347,4 @@ impl<'a> ConnectionRequestProcess<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{borrow::Cow, sync::Arc};
-
-    use ckb_app_config::NetworkConfig;
-    use p2p::{
-        builder::ServiceBuilder,
-        multiaddr::{Multiaddr, Protocol},
-        secio::NoopKeyProvider,
-        service::SessionType,
-    };
-
-    use crate::{
-        NetworkState,
-        peer_store::PeerStore,
-        protocols::hole_punching::{
-            HolePunching,
-            status::{BAD_MESSAGE_BAN_TIME, StatusCode},
-        },
-    };
-
-    use super::*;
-
-    struct TestContext {
-        _tmp_dir: tempfile::TempDir,
-        network_state: Arc<NetworkState>,
-        protocol: HolePunching,
-        p2p_control: ServiceAsyncControl,
-        session_id: PeerIndex,
-    }
-
-    fn build_test_context(authenticated_peer: &PeerId) -> TestContext {
-        let session_id = 1.into();
-        let tmp_dir = tempfile::tempdir().expect("create tempdir");
-        let remote_addr: Multiaddr = format!(
-            "/ip4/127.0.0.1/tcp/42/p2p/{}",
-            authenticated_peer.to_base58()
-        )
-        .parse()
-        .unwrap();
-        let target = PeerId::random();
-
-        let network_state = Arc::new(
-            NetworkState::from_config(NetworkConfig {
-                max_peers: 4,
-                max_outbound_peers: 1,
-                path: tmp_dir.path().to_path_buf(),
-                public_addresses: vec![{
-                    let mut addr: Multiaddr = "/ip4/127.0.0.1/tcp/8115".parse().unwrap();
-                    addr.push(Protocol::P2P(Cow::Borrowed(target.as_bytes())));
-                    addr
-                }],
-                ..Default::default()
-            })
-            .expect("init network state"),
-        );
-        network_state
-            .peer_registry
-            .write()
-            .accept_peer(
-                remote_addr,
-                session_id,
-                SessionType::Inbound,
-                &mut PeerStore::default(),
-            )
-            .expect("accept peer");
-
-        let protocol = HolePunching::new(Arc::clone(&network_state));
-        let service = ServiceBuilder::<NoopKeyProvider>::default().build(());
-        let p2p_control = service.control().clone();
-
-        TestContext {
-            _tmp_dir: tmp_dir,
-            network_state,
-            protocol,
-            p2p_control,
-            session_id,
-        }
-    }
-
-    fn listen_addrs_without_peer_id() -> packed::AddressVec {
-        let listen_addr: Multiaddr = "/ip4/192.0.2.1/tcp/8333".parse().unwrap();
-        packed::AddressVec::new_builder()
-            .push(
-                packed::Address::new_builder()
-                    .bytes(listen_addr.to_vec())
-                    .build(),
-            )
-            .build()
-    }
-
-    #[tokio::test]
-    async fn rejects_forged_from_for_listen_address_without_peer_id() {
-        let forged_from = PeerId::random();
-        let authenticated_peer = PeerId::random();
-        let mut context = build_test_context(&authenticated_peer);
-
-        let request = packed::ConnectionRequest::new_builder()
-            .from(forged_from.as_bytes())
-            .to(context.network_state.local_peer_id().as_bytes())
-            .max_hops(MAX_HOPS)
-            .listen_addrs(listen_addrs_without_peer_id())
-            .build();
-
-        let status = ConnectionRequestProcess::new(
-            request.as_reader(),
-            &mut context.protocol,
-            context.session_id,
-            &context.p2p_control,
-            0,
-        )
-        .execute()
-        .await;
-
-        assert_eq!(status.code(), StatusCode::InvalidFromPeerId);
-        assert_eq!(status.should_ban(), Some(BAD_MESSAGE_BAN_TIME));
-        assert!(
-            !context
-                .protocol
-                .pending_delivered
-                .contains_key(&forged_from)
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_forged_from_with_unauthenticated_non_empty_route() {
-        let forged_from = PeerId::random();
-        let authenticated_peer = PeerId::random();
-        let forged_previous_hop = PeerId::random();
-        let mut context = build_test_context(&authenticated_peer);
-
-        let route = packed::BytesVec::new_builder()
-            .push(forged_previous_hop.as_bytes())
-            .build();
-        let request = packed::ConnectionRequest::new_builder()
-            .from(forged_from.as_bytes())
-            .to(context.network_state.local_peer_id().as_bytes())
-            .max_hops(MAX_HOPS)
-            .listen_addrs(listen_addrs_without_peer_id())
-            .route(route)
-            .build();
-
-        let status = ConnectionRequestProcess::new(
-            request.as_reader(),
-            &mut context.protocol,
-            context.session_id,
-            &context.p2p_control,
-            0,
-        )
-        .execute()
-        .await;
-
-        assert_eq!(status.code(), StatusCode::InvalidFromPeerId);
-        assert_eq!(status.should_ban(), Some(BAD_MESSAGE_BAN_TIME));
-        assert!(
-            !context
-                .protocol
-                .pending_delivered
-                .contains_key(&forged_from)
-        );
-    }
-}
+mod tests;

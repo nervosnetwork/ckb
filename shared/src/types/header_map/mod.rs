@@ -16,6 +16,8 @@ mod backend_sled;
 mod benchmarks;
 mod kernel_lru;
 mod memory;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use self::{
     backend::KeyValueBackend, backend_sled::SledBackend, kernel_lru::HeaderMapKernel,

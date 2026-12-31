@@ -84,6 +84,11 @@ impl MemoryMap {
         self.0.read().contains_key(key)
     }
 
+    #[cfg(test)]
+    pub(super) fn can_write(&self) -> bool {
+        self.0.try_write().is_some()
+    }
+
     pub(crate) fn get_refresh(&self, key: &Byte32) -> Option<HeaderIndexView> {
         let mut guard = self.0.write();
         guard
@@ -120,18 +125,29 @@ impl MemoryMap {
         })
     }
 
+    pub(crate) fn front_n(&self, size_limit: usize) -> Option<Vec<HeaderIndexView>> {
+        let guard = self.0.read();
+        let size = guard.len();
+        if size > size_limit {
+            let num = size - size_limit;
+            Some(
+                guard
+                    .iter()
+                    .take(num)
+                    .map(|(key, value)| (key.clone(), value.clone()).into())
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn get(&self, key: &Byte32) -> Option<HeaderIndexView> {
         self.0
             .read()
             .get(key)
             .cloned()
             .map(|inner| (key.clone(), inner).into())
-    }
-
-    pub(crate) fn eviction_candidates(&self, size_limit: usize) -> Option<Vec<Byte32>> {
-        let guard = self.0.read();
-        let size = guard.len();
-        (size > size_limit).then(|| guard.keys().take(size - size_limit).cloned().collect())
     }
 
     pub(crate) fn shrink_to_fit(&self) {

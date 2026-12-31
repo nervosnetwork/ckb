@@ -6,7 +6,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: ["**"]
+    branches-ignore: ['release-plz-*-tmp-*']
   merge_group: {}
   workflow_dispatch: {}
 
@@ -19,7 +19,10 @@ env:
 jobs:
   build:
     name: Build binaries
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      (startsWith(github.head_ref, 'release-plz-') && contains(github.head_ref, '-tmp-'))
     runs-on: ${{ github.repository_owner == 'nervosnetwork' && 'blacksmith-16vcpu-ubuntu-2204' || 'ubuntu-22.04' }}
     steps:
       - name: Free up disk space
@@ -50,7 +53,7 @@ jobs:
       - name: Build ckb and ckb-test binaries
         run: |
           make submodule-init
-          cargo build --locked --bin ckb --verbose --release --features "deadlock_detection"
+          cargo build --locked --bin ckb --verbose --release --features "test,deadlock_detection"
           cargo build --locked -p ckb-test --verbose --release --features "deadlock_detection"
         shell: bash
       - name: Upload ckb binary
@@ -75,7 +78,10 @@ jobs:
   test:
     name: Run tests (chunk ${{ matrix.chunk_index }})
     needs: build
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      (startsWith(github.head_ref, 'release-plz-') && contains(github.head_ref, '-tmp-'))
     runs-on: ${{ github.repository_owner == 'nervosnetwork' && 'blacksmith-8vcpu-ubuntu-2204' || 'ubuntu-22.04' }}
     strategy:
       fail-fast: true
@@ -149,7 +155,10 @@ jobs:
   ci_integration_tests_ubuntu:
     name: ci_integration_tests_ubuntu
     needs: test
-    if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) }}
+    if: >-
+      ${{ always() && (github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name != github.repository ||
+          (startsWith(github.head_ref, 'release-plz-') && contains(github.head_ref, '-tmp-'))) }}
     runs-on: ubuntu-latest
     steps:
       - name: Download shard JSON reports
@@ -196,7 +205,10 @@ jobs:
 
   ci_cli_bats_test:
     name: ci_cli_bats_test
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      (startsWith(github.head_ref, 'release-plz-') && contains(github.head_ref, '-tmp-'))
     runs-on: ${{ github.repository_owner == 'nervosnetwork' && 'blacksmith-16vcpu-ubuntu-2204' || 'ubuntu-22.04' }}
     steps:
       - name: Free up disk space

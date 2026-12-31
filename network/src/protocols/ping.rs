@@ -163,6 +163,22 @@ impl ServiceProtocol for PingHandler {
 
     async fn connected(&mut self, context: ProtocolContextMutRef<'_>, version: &str) {
         let session = context.session;
+        let is_registered = self.network_state.with_peer_registry_mut(|reg| {
+            if let Some(peer) = reg.get_peer_mut(session.id) {
+                peer.protocols.insert(context.proto_id, version.to_owned());
+                true
+            } else {
+                false
+            }
+        });
+        if !is_registered {
+            debug!(
+                "Disconnect unregistered session {:?} attempting to open ping protocol",
+                session.id
+            );
+            let _ = context.disconnect(session.id).await;
+            return;
+        }
         self.connected_session_ids
             .entry(session.id)
             .or_insert_with(|| PingStatus {
@@ -175,12 +191,6 @@ impl ServiceProtocol for PingHandler {
             context.proto_id, session.id, session.address, session.ty, version
         );
         debug!("Connected sessions are: {:?}", self.connected_session_ids);
-        // Register open ping protocol
-        self.network_state.with_peer_registry_mut(|reg| {
-            reg.get_peer_mut(session.id).map(|peer| {
-                peer.protocols.insert(context.proto_id, version.to_owned());
-            })
-        });
     }
 
     async fn disconnected(&mut self, context: ProtocolContextMutRef<'_>) {
@@ -200,6 +210,18 @@ impl ServiceProtocol for PingHandler {
 
     async fn received(&mut self, context: ProtocolContextMutRef<'_>, data: Bytes) {
         let session = context.session;
+        if !self.connected_session_ids.contains_key(&session.id)
+            || self
+                .network_state
+                .with_peer_registry(|reg| reg.get_peer(session.id).is_none())
+        {
+            debug!(
+                "Ignore ping message from unregistered session {:?}",
+                session.id
+            );
+            let _ = context.disconnect(session.id).await;
+            return;
+        }
         match PingMessage::decode(data.as_ref()) {
             None => {
                 error!("Message decode error");
@@ -266,7 +288,7 @@ impl ServiceProtocol for PingHandler {
                     }
                 }
             }
-            _ => panic!("unknown token {token}"),
+            _ => error!("ignore unknown ping token {token}"),
         }
     }
 
