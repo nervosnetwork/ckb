@@ -64,7 +64,11 @@ fn json_bytes(hex: &str) -> ckb_jsonrpc_types::JsonBytes {
 }
 
 // Setup the running environment
-pub(crate) fn setup_rpc_test_suite(height: u64, consensus: Option<Consensus>) -> RpcTestSuite {
+pub(crate) fn setup_rpc_test_suite(
+    height: u64,
+    consensus: Option<Consensus>,
+    with_fork: bool,
+) -> RpcTestSuite {
     let consensus = consensus.unwrap_or_else(always_success_consensus);
     let (async_handle, runtime_stop_rx, runtime) = new_global_runtime(None);
     let (shared, mut pack) = SharedBuilder::with_temp_db()
@@ -228,7 +232,7 @@ pub(crate) fn setup_rpc_test_suite(height: u64, consensus: Option<Consensus>) ->
 
     suite.wait_block_template_number(height + 1);
     // insert a fork block for rpc `get_fork_block` test
-    {
+    if with_fork {
         let fork_block = parent
             .as_advanced_builder()
             .header(

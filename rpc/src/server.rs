@@ -109,34 +109,7 @@ impl RpcServer {
         enable_websocket: bool,
         max_request_body_size: usize,
     ) -> Result<SocketAddr, AnyError> {
-        let stream_config = StreamServerConfig::default()
-            .with_keep_alive(true)
-            .with_pipeline_size(4)
-            .with_shutdown(async move {
-                new_tokio_exit_rx().cancelled().await;
-            });
-
-        // HTTP and WS server.
-        let post_router = post(handle_jsonrpc::<Option<Session>>);
-        let get_router = if enable_websocket {
-            get(handle_jsonrpc_ws::<Option<Session>>)
-        } else {
-            get(get_error_handler)
-        };
-        let method_router = post_router.merge(get_router);
-
-        let app = Router::new()
-            .route("/", method_router.clone())
-            .route("/{*path}", method_router)
-            .route("/ping", get(ping_handler))
-            .layer(DefaultBodyLimit::max(max_request_body_size))
-            .layer(Extension(Arc::clone(rpc)))
-            .layer(CorsLayer::permissive())
-            .layer(TimeoutLayer::with_status_code(
-                StatusCode::REQUEST_TIMEOUT,
-                Duration::from_secs(30),
-            ))
-            .layer(Extension(stream_config));
+        let app = rpc_router(Arc::clone(rpc), enable_websocket, max_request_body_size);
 
         let (tx_addr, rx_addr) = tokio::sync::oneshot::channel::<SocketAddr>();
 
@@ -172,7 +145,6 @@ impl RpcServer {
         let listener = TcpListener::bind(tcp_listen_address).await?;
         let tcp_address = listener.local_addr()?;
         handler.spawn(async move {
-            let codec = LinesCodec::new_with_max_length(2 * 1024 * 1024);
             let stream_config = StreamServerConfig::default()
                 .with_channel_size(4)
                 .with_pipeline_size(4)
@@ -186,18 +158,9 @@ impl RpcServer {
                         while let Ok((stream, _)) = listener.accept().await {
                             let rpc = Arc::clone(&rpc);
                             let stream_config = stream_config.clone();
-                            let codec = codec.clone();
                             tokio::spawn(async move {
                                 let (r, w) = stream.into_split();
-                                let r = FramedRead::new(r, codec.clone()).map_ok(StreamMsg::Str);
-                                let w = FramedWrite::new(w, codec).with(|msg| async move {
-                                    Ok::<_, LinesCodecError>(match msg {
-                                        StreamMsg::Str(msg) => msg,
-                                        _ => "".into(),
-                                    })
-                                });
-                                tokio::pin!(w);
-                                if let Err(err) = serve_stream_sink(&rpc, w, r, stream_config).await {
+                                if let Err(err) = serve_tcp_stream(&rpc, r, w, stream_config).await {
                                     info!("TCP RPCServer error: {:?}", err);
                                 }
                             });
@@ -209,6 +172,81 @@ impl RpcServer {
             }
         });
         Ok(tcp_address)
+    }
+}
+
+fn rpc_router(rpc: Arc<IoHandler>, enable_websocket: bool, max_request_body_size: usize) -> Router {
+    let stream_config = StreamServerConfig::default()
+        .with_keep_alive(true)
+        .with_pipeline_size(4)
+        .with_shutdown(async move { new_tokio_exit_rx().cancelled().await });
+    let post_router = post(handle_jsonrpc::<Option<Session>>);
+    let get_router = if enable_websocket {
+        get(handle_jsonrpc_ws::<Option<Session>>)
+    } else {
+        get(get_error_handler)
+    };
+    let method_router = post_router.merge(get_router);
+    Router::new()
+        .route("/", method_router.clone())
+        .route("/{*path}", method_router)
+        .route("/ping", get(ping_handler))
+        .layer(DefaultBodyLimit::max(max_request_body_size))
+        .layer(Extension(rpc))
+        .layer(CorsLayer::permissive())
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ))
+        .layer(Extension(stream_config))
+}
+
+async fn serve_tcp_stream<R, W>(
+    rpc: &IoHandler,
+    read: R,
+    write: W,
+    config: StreamServerConfig,
+) -> Result<(), LinesCodecError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let codec = LinesCodec::new_with_max_length(2 * 1024 * 1024);
+    let read = FramedRead::new(read, codec.clone()).map_ok(StreamMsg::Str);
+    let write = FramedWrite::new(write, codec).with(|msg| async move {
+        Ok::<_, LinesCodecError>(match msg {
+            StreamMsg::Str(msg) => msg,
+            _ => "".into(),
+        })
+    });
+    tokio::pin!(write);
+    serve_stream_sink(rpc, write, read, config).await
+}
+
+#[cfg(feature = "simulation")]
+impl RpcServer {
+    /// Builds the production HTTP/WebSocket router for a simulated listener.
+    pub fn simulation_http_router(
+        rpc: Arc<IoHandler>,
+        enable_websocket: bool,
+        max_request_body_size: usize,
+    ) -> Router {
+        rpc_router(rpc, enable_websocket, max_request_body_size)
+    }
+
+    /// Serves one simulated TCP connection using the production RPC stream handler.
+    pub async fn serve_simulation_connection<S>(
+        rpc: &IoHandler,
+        stream: S,
+    ) -> Result<(), LinesCodecError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let (read, write) = tokio::io::split(stream);
+        let config = StreamServerConfig::default()
+            .with_channel_size(4)
+            .with_pipeline_size(4);
+        serve_tcp_stream(rpc, read, write, config).await
     }
 }
 

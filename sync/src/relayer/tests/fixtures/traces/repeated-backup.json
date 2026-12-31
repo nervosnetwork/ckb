@@ -1,0 +1,1 @@
+{"scenario":"failover","seed":7,"delay_ms":77,"drop_backup":true,"repeat_backup":true,"sync_first":true}

@@ -19,3 +19,4 @@ web-time = "1.1.0"
 [features]
 default = []
 enable_faketime = []
+simulation = []

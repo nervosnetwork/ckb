@@ -1,4 +1,4 @@
-use crate::tests::{RpcTestRequest, always_success_transaction, setup};
+use crate::tests::{RpcTestRequest, always_success_transaction, setup::setup_rpc_test_suite};
 use ckb_store::ChainStore;
 use ckb_test_chain_utils::{always_success_cell, always_success_consensus};
 use ckb_types::{
@@ -7,12 +7,13 @@ use ckb_types::{
     prelude::*,
 };
 use serde_json::json;
-use std::{sync::Arc, thread::sleep, time::Duration};
+use std::sync::Arc;
 
 #[test]
 #[ignore]
 fn test_get_block_template_cache() {
-    let suite = setup(always_success_consensus());
+    // The shared fork fixture can populate uncles before the first template read.
+    let suite = setup_rpc_test_suite(20, Some(always_success_consensus()), false);
     // block template cache will expire when new uncle block is added to the chain
     {
         let response_old = suite.rpc(&RpcTestRequest {
@@ -22,6 +23,7 @@ fn test_get_block_template_cache() {
             params: vec![],
         });
 
+        assert_eq!(response_old.result["uncles"], json!([]));
         let store = suite.shared.store();
         let tip = store.get_tip_header().unwrap();
         let parent = store.get_block(&tip.parent_hash()).unwrap();
@@ -40,15 +42,7 @@ fn test_get_block_template_cache() {
             .blocking_process_block(Arc::new(fork_block))
             .expect("processing new block should be ok");
 
-        assert_eq!(response_old.result["uncles"].to_string(), "[]");
-        sleep(Duration::from_secs(4));
-        let response_new = suite.rpc(&RpcTestRequest {
-            id: 42,
-            jsonrpc: "2.0".to_string(),
-            method: "get_block_template".to_string(),
-            params: vec![],
-        });
-        assert_ne!(response_new.result["uncles"].to_string(), "[]");
+        suite.wait_block_template_array_ge("uncles", 1);
     }
 
     // block template cache will expire when new transaction is added to the pool
@@ -60,6 +54,7 @@ fn test_get_block_template_cache() {
             params: vec![],
         });
 
+        assert_eq!(response_old.result["proposals"], json!([]));
         let store = suite.shared.store();
         let tip = store.get_tip_header().unwrap();
         let tip_block = store.get_block(&tip.hash()).unwrap();
@@ -88,14 +83,6 @@ fn test_get_block_template_cache() {
             params: vec![json!(new_tx), json!("passthrough")],
         });
 
-        assert_eq!(response_old.result["proposals"].to_string(), "[]");
-        sleep(Duration::from_secs(4));
-        let response_new = suite.rpc(&RpcTestRequest {
-            id: 42,
-            jsonrpc: "2.0".to_string(),
-            method: "get_block_template".to_string(),
-            params: vec![],
-        });
-        assert_ne!(response_new.result["proposals"].to_string(), "[]");
+        suite.wait_block_template_array_ge("proposals", 1);
     }
 }

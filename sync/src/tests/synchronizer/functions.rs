@@ -49,6 +49,13 @@ use crate::{
 };
 
 fn start_chain(consensus: Option<Consensus>) -> (ChainServiceScope, Shared, Synchronizer) {
+    start_chain_with_sync_config(consensus, Default::default())
+}
+
+fn start_chain_with_sync_config(
+    consensus: Option<Consensus>,
+    config: ckb_app_config::SyncConfig,
+) -> (ChainServiceScope, Shared, Synchronizer) {
     let mut builder = SharedBuilder::with_temp_db();
 
     let consensus = consensus.unwrap_or_default();
@@ -67,7 +74,7 @@ fn start_chain(consensus: Option<Consensus>) -> (ChainServiceScope, Shared, Sync
 
     let sync_shared = Arc::new(SyncShared::new(
         shared.clone(),
-        Default::default(),
+        config,
         pack.take_relay_tx_receiver(),
     ));
     let synchronizer = Synchronizer::new(chain.chain_controller().clone(), sync_shared);
@@ -194,7 +201,6 @@ fn test_locator() {
 
 #[test]
 fn test_locate_latest_common_block() {
-    let _log_guard = ckb_logger_service::init_for_test("debug").expect("init log");
     let consensus = Consensus::default();
     let (chain1, shared1, synchronizer1) = start_chain(Some(consensus.clone()));
     let (chain2, shared2, synchronizer2) = start_chain(Some(consensus.clone()));
@@ -712,6 +718,83 @@ fn mock_network_context(peer_num: usize) -> DummyNetworkContext {
         disconnected: Arc::new(Mutex::new(HashSet::default())),
         banned: Arc::new(Mutex::new(Vec::new())),
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn inline_download_respects_min_work_and_assume_valid_target() {
+    use crate::synchronizer::IBD_BLOCK_FETCH_TOKEN;
+    use ckb_network::CKBProtocolHandler;
+
+    let (source_chain, source, _) = start_chain(None);
+    insert_block(source_chain.chain_controller(), &source, 1, 1);
+    let config = ckb_app_config::SyncConfig {
+        min_chain_work: source.snapshot().total_difficulty().to_owned(),
+        ..Default::default()
+    };
+    for height in 2..=4 {
+        insert_block(
+            source_chain.chain_controller(),
+            &source,
+            height.into(),
+            height,
+        );
+    }
+    let headers: Vec<_> = (1..=4)
+        .map(|n| {
+            let hash = source.store().get_block_hash(n).unwrap();
+            source.store().get_block_header(&hash).unwrap()
+        })
+        .collect();
+    let (_chain, shared, mut sync) = start_chain_with_sync_config(None, config);
+    sync.inline_blocking_for_simulation();
+    let nc: Arc<dyn CKBProtocolContext + Sync> = Arc::new(mock_network_context(1));
+    let peer = 0.into();
+    sync.on_connected(nc.as_ref(), peer);
+    let tick = |sync: &mut Synchronizer| {
+        // Keep the tip in IBD even when concurrent tests advance global faketime.
+        ckb_systemtime::with_simulation_clock(
+            || Some(1_700_000_000_000),
+            || {
+                shared
+                    .async_handle()
+                    .block_on(sync.notify(Arc::clone(&nc), IBD_BLOCK_FETCH_TOKEN));
+            },
+        );
+        sync.shared
+            .state()
+            .read_inflight_blocks()
+            .peer_inflight_count(peer)
+    };
+
+    // Equal work is insufficient, even with no assume-valid target.
+    sync.shared
+        .insert_valid_header(peer, &headers[0])
+        .expect("parent header is present");
+    assert_eq!(tick(&mut sync), 0);
+    *shared.assume_valid_targets() = Some(vec![headers[2].hash().unpack()]);
+    sync.shared
+        .insert_valid_header(peer, &headers[1])
+        .expect("parent header is present");
+    assert!(sync.shared.state().min_chain_work_ready());
+    assert_eq!(tick(&mut sync), 0);
+
+    for header in &headers[2..] {
+        sync.shared
+            .insert_valid_header(peer, header)
+            .expect("parent header is present");
+    }
+    assert_eq!(tick(&mut sync), 3);
+    let fourth = (4, headers[3].hash()).into();
+    assert!(
+        sync.shared
+            .state()
+            .read_inflight_blocks()
+            .inflight_state_by_block(&fourth)
+            .is_none()
+    );
+    shared.assume_valid_targets().take();
+    assert_eq!(tick(&mut sync), 4);
 }
 
 #[test]

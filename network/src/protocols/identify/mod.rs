@@ -201,7 +201,7 @@ impl RemoteInfo {
     fn new(session: SessionContext, timeout: Duration) -> RemoteInfo {
         RemoteInfo {
             session,
-            connected_at: Instant::now(),
+            connected_at: crate::monotonic_now(),
             timeout,
             has_received: false,
         }
@@ -355,13 +355,28 @@ impl<T: Callback> ServiceProtocol for IdentifyProtocol<T> {
     }
 
     async fn notify(&mut self, context: &mut ProtocolContext, _token: u64) {
-        for (session_id, info) in &self.remote_infos {
-            if !info.has_received && (info.connected_at + info.timeout) <= Instant::now() {
-                let misbehave_result = self.callback.misbehave(&info.session, Misbehavior::Timeout);
-                if misbehave_result.is_disconnect() {
-                    let _ = context.disconnect(*session_id).await;
-                }
+        if crate::seeded_network_rng_active() {
+            for id in super::sorted_session_ids(self.remote_infos.keys().copied()) {
+                check_timeout(&mut self.callback, context, id, &self.remote_infos[&id]).await;
             }
+        } else {
+            for (session_id, info) in &self.remote_infos {
+                check_timeout(&mut self.callback, context, *session_id, info).await;
+            }
+        }
+    }
+}
+
+async fn check_timeout<T: Callback>(
+    callback: &mut T,
+    context: &mut ProtocolContext,
+    session_id: SessionId,
+    info: &RemoteInfo,
+) {
+    if !info.has_received && (info.connected_at + info.timeout) <= crate::monotonic_now() {
+        let result = callback.misbehave(&info.session, Misbehavior::Timeout);
+        if result.is_disconnect() {
+            let _ = context.disconnect(session_id).await;
         }
     }
 }

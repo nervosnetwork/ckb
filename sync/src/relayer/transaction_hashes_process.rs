@@ -52,6 +52,16 @@ impl<'a> TransactionHashesProcess<'a> {
             .filter(|tx_hash| !state.has_sent_rejected_tx_variant(tx_hash, self.peer))
             .collect();
 
+        // HashSet iteration uses process-specific randomness. Stabilize the
+        // otherwise unspecified equal-priority enqueue order only in simulations.
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        let tx_hashes = if state.simulation_clock_active() {
+            let mut sorted = tx_hashes;
+            sorted.sort_unstable_by(|a, b| a.as_slice().cmp(b.as_slice()));
+            sorted
+        } else {
+            tx_hashes
+        };
         // A known tx may still be under verification, keep this peer in case its body is discarded
         state.add_tx_fallback_peer(known_tx_hashes.into_iter(), self.peer);
         state.add_ask_for_txs(self.peer, tx_hashes)

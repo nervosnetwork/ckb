@@ -1,0 +1,245 @@
+{
+  "case": {
+    "scenario": "interrupted",
+    "seed": 19,
+    "fork": true,
+    "partition_secs": [
+      120,
+      600
+    ],
+    "schedule": {
+      "version": 1,
+      "rounds": [
+        {
+          "primary": 0,
+          "failover": false,
+          "reverse": false,
+          "duplicate": false,
+          "delay_ms": 36,
+          "downstream": [
+            {
+              "deliver": {
+                "delay_ms": 39,
+                "duplicate": false
+              }
+            },
+            {
+              "deliver": {
+                "delay_ms": 5,
+                "duplicate": false
+              }
+            },
+            {
+              "deliver": {
+                "delay_ms": 74,
+                "duplicate": true
+              }
+            }
+          ],
+          "switch_source": false,
+          "fork": false
+        },
+        {
+          "primary": 1,
+          "failover": true,
+          "reverse": true,
+          "duplicate": false,
+          "delay_ms": 192,
+          "downstream": [
+            {
+              "reannounce": {
+                "reconnect": false
+              }
+            },
+            {
+              "deliver": {
+                "delay_ms": 54,
+                "duplicate": false
+              }
+            },
+            {
+              "deliver": {
+                "delay_ms": 6,
+                "duplicate": false
+              }
+            }
+          ],
+          "switch_source": true,
+          "fork": false
+        },
+        {
+          "primary": 1,
+          "failover": true,
+          "reverse": true,
+          "duplicate": true,
+          "delay_ms": 64,
+          "downstream": [
+            {
+              "deliver": {
+                "delay_ms": 48,
+                "duplicate": false
+              }
+            },
+            {
+              "deliver": {
+                "delay_ms": 77,
+                "duplicate": false
+              }
+            },
+            {
+              "reannounce": {
+                "reconnect": true
+              }
+            }
+          ],
+          "switch_source": false,
+          "fork": true
+        },
+        {
+          "primary": 0,
+          "failover": true,
+          "reverse": false,
+          "duplicate": false,
+          "delay_ms": 63,
+          "downstream": [
+            {
+              "deliver": {
+                "delay_ms": 89,
+                "duplicate": true
+              }
+            },
+            {
+              "deliver": {
+                "delay_ms": 76,
+                "duplicate": true
+              }
+            },
+            {
+              "deliver": {
+                "delay_ms": 49,
+                "duplicate": false
+              }
+            }
+          ],
+          "switch_source": true,
+          "fork": false
+        },
+        {
+          "primary": 1,
+          "failover": false,
+          "reverse": false,
+          "duplicate": true,
+          "delay_ms": 186,
+          "downstream": [
+            {
+              "deliver": {
+                "delay_ms": 80,
+                "duplicate": true
+              }
+            },
+            {
+              "deliver": {
+                "delay_ms": 18,
+                "duplicate": true
+              }
+            },
+            {
+              "deliver": {
+                "delay_ms": 3,
+                "duplicate": false
+              }
+            }
+          ],
+          "switch_source": false,
+          "fork": false
+        },
+        {
+          "primary": 0,
+          "failover": true,
+          "reverse": false,
+          "duplicate": false,
+          "delay_ms": 74,
+          "downstream": [
+            {
+              "deliver": {
+                "delay_ms": 12,
+                "duplicate": false
+              }
+            },
+            {
+              "deliver": {
+                "delay_ms": 73,
+                "duplicate": false
+              }
+            },
+            {
+              "reannounce": {
+                "reconnect": false
+              }
+            }
+          ],
+          "switch_source": true,
+          "fork": false
+        },
+        {
+          "primary": 1,
+          "failover": false,
+          "reverse": true,
+          "duplicate": false,
+          "delay_ms": 11,
+          "downstream": [
+            {
+              "reannounce": {
+                "reconnect": true
+              }
+            },
+            {
+              "deliver": {
+                "delay_ms": 1,
+                "duplicate": true
+              }
+            },
+            {
+              "deliver": {
+                "delay_ms": 4,
+                "duplicate": true
+              }
+            }
+          ],
+          "switch_source": false,
+          "fork": true
+        },
+        {
+          "primary": 1,
+          "failover": false,
+          "reverse": true,
+          "duplicate": true,
+          "delay_ms": 195,
+          "downstream": [
+            {
+              "deliver": {
+                "delay_ms": 18,
+                "duplicate": false
+              }
+            },
+            {
+              "deliver": {
+                "delay_ms": 8,
+                "duplicate": true
+              }
+            },
+            {
+              "deliver": {
+                "delay_ms": 30,
+                "duplicate": true
+              }
+            }
+          ],
+          "switch_source": true,
+          "fork": false
+        }
+      ]
+    }
+  },
+  "expected": "seed=19 continuous\nround=0 source=0 failover=false reverse=false duplicate=false delay=36 tip=Byte32(0x9f93f748cec84a6fad8de1b1ee9cf19f36af2a720214d2649fe60e82ea667315) tx=Byte32(0x759ff7092957d3dcec408c39b17160a86ac4088a95483980cf14fa518bba63b8) downstream=[Deliver { delay_ms: 39, duplicate: false }, Deliver { delay_ms: 5, duplicate: false }, Deliver { delay_ms: 74, duplicate: true }] switch_source=false fork=None\nverified round=0 owner=SessionId(0) synced=3 delivered=[0, 1, 2] sessions=[SessionId(100), SessionId(101), SessionId(102)] pool=1\nround=1 source=1 failover=true reverse=true duplicate=false delay=192 tip=Byte32(0xdbb007e065ded6de05ff8358f85fff65e015cea457e591bd7c5b557eb02b5a07) tx=Byte32(0xffe461027cbcc2549ab6e59710c2da10842a052fa487dc9bf13a2f5aa15c6ff8) downstream=[Reannounce { reconnect: false }, Deliver { delay_ms: 54, duplicate: false }, Deliver { delay_ms: 6, duplicate: false }] switch_source=true fork=None\nverified round=1 owner=SessionId(3) synced=3 delivered=[0, 1, 2] sessions=[SessionId(100), SessionId(101), SessionId(102)] pool=2\nround=2 source=1 failover=true reverse=true duplicate=true delay=64 tip=Byte32(0x8e8c17d3ea85b5582fb57b5c247f65515e056e1c0833c31ade993a2ab1021617) tx=Byte32(0xa7837492529498114293dfc0f2aaf37e30d71e095aa2c4c2cad0c561538745d1) downstream=[Deliver { delay_ms: 48, duplicate: false }, Deliver { delay_ms: 77, duplicate: false }, Reannounce { reconnect: true }] switch_source=false fork=Some(Byte32(0x437381e8537b99fd22c1812948ecd2b42c15ec350b1006b039486b7816e4da3e))\nverified round=2 owner=SessionId(5) synced=3 delivered=[0, 1, 2] sessions=[SessionId(100), SessionId(101), SessionId(109)] replaced=Byte32(0x437381e8537b99fd22c1812948ecd2b42c15ec350b1006b039486b7816e4da3e)->Byte32(0x50209326590dbfad3718caf739487080d5e93194c983ba3bfa405c5d7e23f904) partition_secs=120 pool=3\nround=3 source=0 failover=true reverse=false duplicate=false delay=63 tip=Byte32(0xbdbaa99aca16181649a568665eb0e71287d6eec0ad14c9de4f7420acb1949e76) tx=Byte32(0xc8dd8bef825b31d7d4e3e3f9abdfc778e5c6abbc9a269721d2db089daca903de) downstream=[Deliver { delay_ms: 89, duplicate: true }, Deliver { delay_ms: 76, duplicate: true }, Deliver { delay_ms: 49, duplicate: false }] switch_source=true fork=None\nverified round=3 owner=SessionId(7) synced=3 delivered=[0, 1, 2] sessions=[SessionId(100), SessionId(101), SessionId(109)] pool=4\nround=4 source=1 failover=false reverse=false duplicate=true delay=186 tip=Byte32(0xff741c8f2c4485f660c2e445e043106de4824f0586af5bdeab1998a39b4b62b3) tx=Byte32(0x7a37de0da52553c4911e02256e0f8b73b037933a8383197a81951aaf8146b010) downstream=[Deliver { delay_ms: 80, duplicate: true }, Deliver { delay_ms: 18, duplicate: true }, Deliver { delay_ms: 3, duplicate: false }] switch_source=false fork=None\ninterrupted round=4 tip=Byte32(0xbdbaa99aca16181649a568665eb0e71287d6eec0ad14c9de4f7420acb1949e76)\nseed=19 continuous\nreopened Byte32(0xbdbaa99aca16181649a568665eb0e71287d6eec0ad14c9de4f7420acb1949e76)\nround=4 source=1 failover=false reverse=false duplicate=true delay=186 tip=Byte32(0xff741c8f2c4485f660c2e445e043106de4824f0586af5bdeab1998a39b4b62b3) tx=Byte32(0x7a37de0da52553c4911e02256e0f8b73b037933a8383197a81951aaf8146b010) downstream=[Deliver { delay_ms: 80, duplicate: true }, Deliver { delay_ms: 18, duplicate: true }, Deliver { delay_ms: 3, duplicate: false }] switch_source=false fork=None\nverified round=4 owner=SessionId(8) synced=3 delivered=[0, 1, 2] sessions=[SessionId(100), SessionId(101), SessionId(102)] pool=1\nround=5 source=0 failover=true reverse=false duplicate=false delay=74 tip=Byte32(0x61dad6e5ec21684e2bb2e95cf38df3d4b61510a0b3b703b1624dbe0fd856e069) tx=Byte32(0x55001e656342732d38ab446d684afa2f84e9f98c98628ab934d63767b6edc009) downstream=[Deliver { delay_ms: 12, duplicate: false }, Deliver { delay_ms: 73, duplicate: false }, Reannounce { reconnect: false }] switch_source=true fork=None\nverified round=5 owner=SessionId(11) synced=3 delivered=[0, 1, 2] sessions=[SessionId(100), SessionId(101), SessionId(102)] pool=2\nround=6 source=1 failover=false reverse=true duplicate=false delay=11 tip=Byte32(0x67a3504a3bfd1c5729279225ffbb1db3076496488fa4f7a77f6f13a826295c1b) tx=Byte32(0xaf7bc89bd46067c0caf2f7e81ef7269d6d3d7a222c4bca881a8876c16d6700a6) downstream=[Reannounce { reconnect: true }, Deliver { delay_ms: 1, duplicate: true }, Deliver { delay_ms: 4, duplicate: true }] switch_source=false fork=Some(Byte32(0x52a4a52f25fc46136e47d576eb7379a1e32aa846cc601657e0d69a2ace89d8bf))\nverified round=6 owner=SessionId(12) synced=3 delivered=[0, 1, 2] sessions=[SessionId(113), SessionId(101), SessionId(102)] replaced=Byte32(0x52a4a52f25fc46136e47d576eb7379a1e32aa846cc601657e0d69a2ace89d8bf)->Byte32(0x47050c912d9daa93aa88b37d11a905345400ae47dfbf33d9a504084d73d295a2) partition_secs=600 pool=3\nround=7 source=1 failover=false reverse=true duplicate=true delay=195 tip=Byte32(0xbaaa6b6eec993b555281461f52ce936d843f7941b6ca752586f601dded497af6) tx=Byte32(0x9ce909f35f77c1ea73966b21c26501cbb8be066fa91ef480bdb468941eecdc1c) downstream=[Deliver { delay_ms: 18, duplicate: false }, Deliver { delay_ms: 8, duplicate: true }, Deliver { delay_ms: 30, duplicate: true }] switch_source=true fork=None\nverified round=7 owner=SessionId(14) synced=3 delivered=[0, 1, 2] sessions=[SessionId(113), SessionId(101), SessionId(102)] pool=4\ncomplete Byte32(0xbaaa6b6eec993b555281461f52ce936d843f7941b6ca752586f601dded497af6)"
+}

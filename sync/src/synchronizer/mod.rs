@@ -78,6 +78,37 @@ struct FetchCMD {
     ibd_state: IBDState,
 }
 
+const DOWNLOAD_THREAD: &str = "BlockDownload";
+
+fn spawn_download_worker(
+    run: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    let run = {
+        use crate::types::DownloadClock;
+
+        // Turmoil's Unix clock is host-local. Capture its epoch and runtime
+        // before crossing the thread boundary, not a fixed timestamp per job.
+        let clock = ckb_systemtime::simulation_clock_active()
+            .then(|| DownloadClock::simulated(unix_time_as_millis()));
+        move || {
+            let Some(clock) = clock else { return run() };
+            // Each dedicated worker owns one clock for its entire lifetime.
+            thread_local! {
+                static CLOCK: std::cell::OnceCell<DownloadClock> = const { std::cell::OnceCell::new() };
+            }
+            CLOCK.with(|slot| assert!(slot.set(clock).is_ok()));
+            ckb_systemtime::with_simulation_clock(
+                || CLOCK.with(|slot| slot.get().map(DownloadClock::now_millis)),
+                run,
+            )
+        }
+    };
+    std::thread::Builder::new()
+        .name(DOWNLOAD_THREAD.into())
+        .spawn(run)
+}
+
 struct BlockFetchCMD {
     sync_shared: Arc<SyncShared>,
     p2p_control: ServiceControl,
@@ -91,36 +122,31 @@ impl BlockFetchCMD {
     fn process_fetch_cmd(&mut self, cmd: FetchCMD) {
         let FetchCMD { peers, ibd_state }: FetchCMD = cmd;
 
-        let fetch_blocks_fn = |cmd: &mut BlockFetchCMD, assume_target: BlockNumber| {
+        let decision = self.can_start.advance(&self.sync_shared);
+        if let Some(fetch_end) = decision.fetch_end() {
             for peer in peers {
                 if ckb_stop_handler::has_received_stop_signal() {
                     return;
                 }
 
-                let mut fetch_end: BlockNumber = u64::MAX;
-                if assume_target != 0 {
-                    fetch_end = assume_target
-                }
-
                 if let Some(fetch) =
-                    BlockFetcher::new(Arc::clone(&cmd.sync_shared), peer, ibd_state)
+                    BlockFetcher::new(Arc::clone(&self.sync_shared), peer, ibd_state)
                         .fetch(fetch_end)
                 {
                     for item in fetch {
                         if ckb_stop_handler::has_received_stop_signal() {
                             return;
                         }
-                        let ctrl = cmd.p2p_control.clone();
-                        let handle = cmd.sync_shared.shared().async_handle();
+                        let ctrl = self.p2p_control.clone();
+                        let handle = self.sync_shared.shared().async_handle();
                         handle.spawn(BlockFetchCMD::send_getblocks(item, ctrl, peer));
                     }
                 }
             }
-        };
-
-        match self.can_start() {
-            CanStart::FetchToTarget(assume_target) => fetch_blocks_fn(self, assume_target),
-            CanStart::Ready => fetch_blocks_fn(self, BlockNumber::MAX),
+            return;
+        }
+        match decision {
+            CanStart::Ready | CanStart::FetchToTarget(_) => unreachable!(),
             CanStart::MinWorkNotReach => {
                 let best_known = self.sync_shared.state().shared_best_header_ref();
                 let number = best_known.number();
@@ -242,20 +268,24 @@ impl BlockFetchCMD {
             }
         }
     }
+}
 
-    fn can_start(&mut self) -> CanStart {
-        if let CanStart::Ready = self.can_start {
-            return self.can_start;
+// Keep download eligibility and the assume-valid boundary identical for the
+// dedicated worker and inline simulations across successive fetch ticks.
+impl CanStart {
+    fn advance(&mut self, sync_shared: &SyncShared) -> Self {
+        if matches!(self, Self::Ready) {
+            return *self;
         }
 
-        let shared = self.sync_shared.shared();
-        let state = self.sync_shared.state();
-
-        let min_work_reach = |flag: &mut CanStart| {
-            if state.min_chain_work_ready() {
-                *flag = CanStart::AssumeValidNotFound;
+        let shared = sync_shared.shared();
+        let state = sync_shared.state();
+        if matches!(self, Self::MinWorkNotReach) {
+            if !state.min_chain_work_ready() {
+                return *self;
             }
-        };
+            *self = Self::AssumeValidNotFound;
+        }
 
         let assume_valid_target_find = |flag: &mut CanStart| {
             let mut assume_valid_targets = shared.assume_valid_targets();
@@ -307,26 +337,20 @@ impl BlockFetchCMD {
             }
         };
 
-        match self.can_start {
-            CanStart::FetchToTarget(_) => {
-                assume_valid_target_find(&mut self.can_start);
-                self.can_start
-            }
-            CanStart::Ready => self.can_start,
-            CanStart::MinWorkNotReach => {
-                min_work_reach(&mut self.can_start);
-                if let CanStart::AssumeValidNotFound = self.can_start {
-                    assume_valid_target_find(&mut self.can_start);
-                }
-                self.can_start
-            }
-            CanStart::AssumeValidNotFound => {
-                assume_valid_target_find(&mut self.can_start);
-                self.can_start
-            }
-        }
+        assume_valid_target_find(self);
+        *self
     }
 
+    fn fetch_end(self) -> Option<BlockNumber> {
+        match self {
+            Self::FetchToTarget(0) | Self::Ready => Some(BlockNumber::MAX),
+            Self::FetchToTarget(height) => Some(height),
+            Self::MinWorkNotReach | Self::AssumeValidNotFound => None,
+        }
+    }
+}
+
+impl BlockFetchCMD {
     async fn send_getblocks(v_fetch: Vec<packed::Byte32>, nc: ServiceControl, peer: PeerIndex) {
         let content = packed::GetBlocks::new_builder()
             .block_hashes(v_fetch.clone())
@@ -353,6 +377,12 @@ pub struct Synchronizer {
     /// Sync shared state
     pub shared: Arc<SyncShared>,
     fetch_channel: Option<channel::Sender<FetchCMD>>,
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    inline_blocking_for_simulation: bool,
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    simulation_use_download_worker: bool,
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    inline_download: CanStart,
 }
 
 impl Synchronizer {
@@ -364,12 +394,40 @@ impl Synchronizer {
             chain,
             shared,
             fetch_channel: None,
+            #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+            inline_blocking_for_simulation: false,
+            #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+            simulation_use_download_worker: false,
+            #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+            inline_download: CanStart::MinWorkNotReach,
         }
     }
 
     /// Get shared state
     pub fn shared(&self) -> &Arc<SyncShared> {
         &self.shared
+    }
+
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    /// Run synchronous work and block fetching inline on a simulated host.
+    /// This changes scheduling and must not be used with a production runtime.
+    pub fn inline_blocking_for_simulation(&mut self) {
+        // Turmoil uses a current-thread runtime, where block_in_place panics.
+        // Simulation runs synchronous protocol handlers inline instead.
+        self.inline_blocking_for_simulation = true;
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn use_download_worker_for_simulation(&mut self) {
+        self.simulation_use_download_worker = true;
+    }
+
+    fn run_blocking<T>(&self, f: impl FnOnce() -> T) -> T {
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        if self.inline_blocking_for_simulation {
+            return f();
+        }
+        tokio::task::block_in_place(f)
     }
 
     async fn try_process(
@@ -389,19 +447,13 @@ impl Synchronizer {
 
         match message {
             packed::SyncMessageUnionReader::GetHeaders(reader) => {
-                tokio::task::block_in_place(|| {
-                    GetHeadersProcess::new(reader, self, peer, &nc).execute()
-                })
+                self.run_blocking(|| GetHeadersProcess::new(reader, self, peer, &nc).execute())
             }
             packed::SyncMessageUnionReader::SendHeaders(reader) => {
-                tokio::task::block_in_place(|| {
-                    HeadersProcess::new(reader, self, peer, &nc).execute()
-                })
+                self.run_blocking(|| HeadersProcess::new(reader, self, peer, &nc).execute())
             }
             packed::SyncMessageUnionReader::GetBlocks(reader) => {
-                tokio::task::block_in_place(|| {
-                    GetBlocksProcess::new(reader, self, peer, &nc).execute()
-                })
+                self.run_blocking(|| GetBlocksProcess::new(reader, self, peer, &nc).execute())
             }
             packed::SyncMessageUnionReader::SendBlock(reader) => {
                 if reader.check_data() {
@@ -646,11 +698,20 @@ impl Synchronizer {
         }
     }
 
+    // DashMap iteration varies across processes. In simulation the first
+    // eligible IBD peer and ties in the stable download sort must be repeatable.
+    fn order_simulated_peers(&self, _peers: &mut [PeerIndex]) {
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        if self.shared.state().simulation_clock_active() {
+            _peers.sort_unstable();
+        }
+    }
+
     fn start_sync_headers(&self, nc: &Arc<dyn CKBProtocolContext + Sync>) {
         let now = unix_time_as_millis();
         let active_chain = self.shared.active_chain();
         let ibd = active_chain.is_initial_block_download();
-        let peers: Vec<PeerIndex> = self
+        let mut peers: Vec<PeerIndex> = self
             .peers()
             .state
             .iter()
@@ -662,6 +723,7 @@ impl Synchronizer {
             return;
         }
 
+        self.order_simulated_peers(&mut peers);
         let tip = self.better_tip_header();
 
         for peer in peers {
@@ -719,6 +781,7 @@ impl Synchronizer {
             })
             .map(|kv_pair| *kv_pair.key())
             .collect();
+        self.order_simulated_peers(&mut peers);
         peers.sort_by_key(|id| {
             ::std::cmp::Reverse(
                 state
@@ -729,7 +792,11 @@ impl Synchronizer {
         peers
     }
 
-    fn find_blocks_to_fetch(&mut self, nc: &Arc<dyn CKBProtocolContext + Sync>, ibd: IBDState) {
+    async fn find_blocks_to_fetch(
+        &mut self,
+        nc: &Arc<dyn CKBProtocolContext + Sync>,
+        ibd: IBDState,
+    ) {
         if self.chain.is_verifying_unverified_blocks_on_startup() {
             trace!(
                 "skip find_blocks_to_fetch, ckb_chain is verifying unverified blocks on startup"
@@ -786,7 +853,16 @@ impl Synchronizer {
 
         // fetch use a lot of cpu time, especially in ibd state
         // so, the fetch function use another thread
-        match nc.p2p_control() {
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        let raw_control =
+            if self.inline_blocking_for_simulation && !self.simulation_use_download_worker {
+                None
+            } else {
+                nc.p2p_control()
+            };
+        #[cfg(not(all(any(test, feature = "simulation"), not(target_family = "wasm"))))]
+        let raw_control = nc.p2p_control();
+        match raw_control {
             Some(raw) => match self.fetch_channel {
                 Some(ref sender) => {
                     if !sender.is_full() {
@@ -808,33 +884,49 @@ impl Synchronizer {
                         })
                         .unwrap();
                     self.fetch_channel = Some(sender);
-                    let thread = ::std::thread::Builder::new();
                     let number = self.shared.state().shared_best_header_ref().number();
-                    const THREAD_NAME: &str = "BlockDownload";
                     let sync_shared: Arc<SyncShared> = Arc::to_owned(self.shared());
-                    let blockdownload_jh = thread
-                        .name(THREAD_NAME.into())
-                        .spawn(move || {
-                            let stop_signal = new_crossbeam_exit_rx();
-                            BlockFetchCMD {
-                                sync_shared,
-                                p2p_control,
-                                recv,
-                                number,
-                                can_start: CanStart::MinWorkNotReach,
-                                start_timestamp: unix_time_as_millis(),
-                            }
-                            .run(stop_signal);
-                        })
-                        .expect("download thread can't start");
-                    register_thread(THREAD_NAME, blockdownload_jh);
+                    let blockdownload_jh = spawn_download_worker(move || {
+                        let stop_signal = new_crossbeam_exit_rx();
+                        BlockFetchCMD {
+                            sync_shared,
+                            p2p_control,
+                            recv,
+                            number,
+                            can_start: CanStart::MinWorkNotReach,
+                            start_timestamp: unix_time_as_millis(),
+                        }
+                        .run(stop_signal);
+                    })
+                    .expect("download thread can't start");
+                    register_thread(DOWNLOAD_THREAD, blockdownload_jh);
                 }
             },
             None => {
+                #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+                let limit = if self.inline_blocking_for_simulation {
+                    let Some(end) = self.inline_download.advance(&self.shared).fetch_end() else {
+                        return;
+                    };
+                    Some(end)
+                } else {
+                    None
+                };
                 for peer in self.get_peers_to_fetch(ibd, &disconnect_list) {
-                    if let Some(fetch) =
-                        tokio::task::block_in_place(|| self.get_blocks_to_fetch(peer, ibd))
-                    {
+                    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+                    let fetch = if let Some(end) = limit {
+                        BlockFetcher::new(Arc::clone(&self.shared), peer, ibd)
+                            .fetch_for_simulation(end)
+                            .await
+                    } else {
+                        self.run_blocking(|| self.get_blocks_to_fetch(peer, ibd))
+                    };
+                    #[cfg(not(all(
+                        any(test, feature = "simulation"),
+                        not(target_family = "wasm")
+                    )))]
+                    let fetch = self.run_blocking(|| self.get_blocks_to_fetch(peer, ibd));
+                    if let Some(fetch) = fetch {
                         for item in fetch {
                             self.send_getblocks(item, nc, peer);
                         }
@@ -954,7 +1046,7 @@ impl CKBProtocolHandler for Synchronizer {
                 }
                 IBD_BLOCK_FETCH_TOKEN => {
                     if self.shared.active_chain().is_initial_block_download() {
-                        self.find_blocks_to_fetch(&nc, IBDState::In);
+                        self.find_blocks_to_fetch(&nc, IBDState::In).await;
                     } else {
                         {
                             self.shared.state().write_inflight_blocks().adjustment = false;
@@ -968,7 +1060,7 @@ impl CKBProtocolHandler for Synchronizer {
                 NOT_IBD_BLOCK_FETCH_TOKEN
                     if !self.shared.active_chain().is_initial_block_download() =>
                 {
-                    self.find_blocks_to_fetch(&nc, IBDState::Out);
+                    self.find_blocks_to_fetch(&nc, IBDState::Out).await;
                 }
                 TIMEOUT_EVICTION_TOKEN => {
                     self.eviction(&nc);
@@ -992,6 +1084,79 @@ impl CKBProtocolHandler for Synchronizer {
 mod block_fetch_cmd_tests {
     use super::*;
     use crate::tests::util::build_chain;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn download_worker_respects_compact_block_grace_period() {
+        let (shared, _chain) = build_chain(0);
+        let mut sim = turmoil::Builder::new()
+            .epoch(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .build();
+        sim.client("sync", async move {
+            let hash = Byte32::zero();
+            let sent = unix_time_as_millis();
+            shared
+                .state()
+                .pending_compact_blocks()
+                .await
+                .insert(hash.clone(), (Default::default(), sent));
+            let (tick, ticks) = channel::bounded(1);
+            let (reply, replies) = channel::bounded(1);
+            let worker = spawn_download_worker(move || {
+                while ticks.recv().is_ok() {
+                    let now = unix_time_as_millis();
+                    let ready = shared.state().compare_with_pending_compact(&hash, now);
+                    reply.send((now, ready)).unwrap();
+                }
+            })?;
+            for (delay, elapsed, ready) in [(0, 0, false), (2000, 2000, false), (1, 2001, true)] {
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                tick.send(()).unwrap();
+                assert_eq!(
+                    replies.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    (sent + elapsed, ready)
+                );
+            }
+            drop(tick);
+            worker.join().unwrap();
+            Ok(())
+        });
+        ckb_systemtime::with_simulation_clock(
+            || turmoil::since_epoch().map(|time| time.as_millis() as u64),
+            || sim.run(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn simulated_fetch_breaks_ties_by_peer_index() {
+        let (shared, chain) = build_chain(0);
+        shared.state().use_simulation_clock();
+        let sync = Synchronizer::new(chain.chain_controller().clone(), Arc::new(shared));
+        let peers: Vec<_> = (0..8).map(PeerIndex::from).collect();
+        for &peer in peers.iter().rev() {
+            sync.peers().sync_connected(peer, false, true, true);
+        }
+        let excluded = HashSet::from([peers[0]]);
+        assert_eq!(sync.get_peers_to_fetch(IBDState::In, &excluded), peers[1..]);
+
+        // A fast response increases capacity, which takes precedence over peer ID.
+        ckb_systemtime::with_simulation_clock(
+            || Some(1_000),
+            || {
+                let mut inflight = sync.shared.state().write_inflight_blocks();
+                let block = ckb_types::BlockNumberAndHash::from((1, Byte32::zero()));
+                assert!(inflight.insert(peers[7], block.clone()));
+                assert!(inflight.remove_by_block(block));
+            },
+        );
+        let mut expected = peers[1..].to_vec();
+        expected.rotate_right(1);
+        assert_eq!(sync.get_peers_to_fetch(IBDState::In, &excluded), expected);
+    }
 
     #[test]
     fn block_download_worker_releases_sync_state_when_channel_closes() {
@@ -1018,12 +1183,13 @@ mod block_fetch_cmd_tests {
                 ibd_state: IBDState::Out,
             })
             .unwrap();
-        let handle = std::thread::spawn(move || {
+        let handle = spawn_download_worker(move || {
             let _ = started_sender.send(());
             worker.run(stop_signal);
             drop(worker);
             let _ = done_sender.send(());
-        });
+        })
+        .unwrap();
         if started.recv_timeout(Duration::from_secs(30)).is_err() {
             let _ = stop_sender.try_send(());
             panic!("worker did not start in time");

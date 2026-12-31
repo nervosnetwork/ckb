@@ -69,6 +69,7 @@ default = []
 # Explicitly enabled by the integration-test node binary.
 test = []
 internal = []
+simulation = ["ckb-systemtime/simulation"]
 with_sentry = ["sentry"]
 portable = ["ckb-db/portable", "ckb-store/portable", "ckb-snapshot/portable"]
 march-native = [

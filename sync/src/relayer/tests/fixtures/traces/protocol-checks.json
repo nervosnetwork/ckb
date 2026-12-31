@@ -1,0 +1,7 @@
+{
+  "case": {
+    "scenario": "protocol-checks",
+    "seed": 7
+  },
+  "expected": "seed=7 protocol-checks\nibd reassigned\norphan stored\norphan connected\nduplicate rejected\n"
+}

@@ -45,7 +45,7 @@ impl PingHandler {
         network_state: Arc<NetworkState>,
     ) -> (PingHandler, Sender<()>) {
         let (control_sender, control_receiver) = channel(CONTROL_CHANNEL_BUFFER_SIZE);
-        let now = Instant::now();
+        let now = crate::monotonic_now();
         (
             PingHandler {
                 interval,
@@ -63,13 +63,13 @@ impl PingHandler {
         trace!("received ping from: {:?}", id);
         self.network_state.with_peer_registry_mut(|reg| {
             if let Some(peer) = reg.get_peer_mut(id) {
-                peer.last_ping_protocol_message_received_at = Some(Instant::now());
+                peer.last_ping_protocol_message_received_at = Some(crate::monotonic_now());
             }
         });
     }
 
     fn pong_received(&mut self, id: SessionId, last_ping: Instant) {
-        let now = Instant::now();
+        let now = crate::monotonic_now();
         self.network_state.with_peer_registry_mut(|reg| {
             if let Some(peer) = reg.get_peer_mut(id) {
                 peer.ping_rtt = Some(now.saturating_duration_since(last_ping));
@@ -79,7 +79,7 @@ impl PingHandler {
     }
 
     async fn ping_peers(&mut self, context: &ProtocolContext) {
-        let now = Instant::now();
+        let now = crate::monotonic_now();
         let send_nonce = nonce(&now, self.start_time);
         let peers: HashSet<SessionId> = self
             .connected_session_ids
@@ -101,7 +101,7 @@ impl PingHandler {
             let proto_id = context.proto_id;
             if context
                 .filter_broadcast(
-                    TargetSession::Multi(Box::new(peers.into_iter())),
+                    TargetSession::Multi(ping_targets(peers)),
                     proto_id,
                     ping_msg,
                 )
@@ -110,6 +110,34 @@ impl PingHandler {
             {
                 debug!("Failed to send message");
             }
+        }
+    }
+}
+
+fn ping_targets(peers: HashSet<SessionId>) -> Box<dyn Iterator<Item = SessionId> + Send> {
+    if crate::seeded_network_rng_active() {
+        Box::new(super::sorted_session_ids(peers.into_iter()).into_iter())
+    } else {
+        Box::new(peers.into_iter())
+    }
+}
+
+#[cfg(all(test, feature = "simulation"))]
+mod simulation_tests {
+    use super::*;
+
+    #[test]
+    fn seeded_ping_targets_are_independent_of_hash_order() {
+        let run = || {
+            crate::with_simulation_seed(7, || {
+                let peers = (0..32).map(SessionId::from).collect();
+                ping_targets(peers).collect::<Vec<_>>()
+            })
+        };
+        let expected = run();
+        assert_eq!(expected, (0..32).map(SessionId::from).collect::<Vec<_>>());
+        for _ in 0..20 {
+            assert_eq!(run(), expected);
         }
     }
 }
@@ -136,7 +164,7 @@ impl PingStatus {
 
     /// Time duration since we last send ping.
     fn elapsed(&self) -> Duration {
-        Instant::now().saturating_duration_since(self.last_ping_sent_at)
+        crate::monotonic_now().saturating_duration_since(self.last_ping_sent_at)
     }
 }
 
@@ -182,7 +210,7 @@ impl ServiceProtocol for PingHandler {
         self.connected_session_ids
             .entry(session.id)
             .or_insert_with(|| PingStatus {
-                last_ping_sent_at: Instant::now(),
+                last_ping_sent_at: crate::monotonic_now(),
                 processing: false,
                 nonce: 0,
             });
@@ -275,16 +303,15 @@ impl ServiceProtocol for PingHandler {
             SEND_PING_TOKEN => self.ping_peers(context).await,
             CHECK_TIMEOUT_TOKEN => {
                 let timeout = self.timeout;
-                for (id, _ps) in self
-                    .connected_session_ids
-                    .iter()
-                    .filter(|(_id, ps)| ps.processing && ps.elapsed() >= timeout)
-                {
-                    debug!("Ping timeout, {:?}", id);
-                    if let Err(err) =
-                        async_disconnect_with_message(context.control(), *id, "ping timeout").await
+                if crate::seeded_network_rng_active() {
+                    for id in super::sorted_session_ids(self.connected_session_ids.keys().copied())
                     {
-                        debug!("Disconnect failed {:?}, error: {:?}", id, err);
+                        check_ping_timeout(context, id, &self.connected_session_ids[&id], timeout)
+                            .await;
+                    }
+                } else {
+                    for (id, status) in &self.connected_session_ids {
+                        check_ping_timeout(context, *id, status, timeout).await;
                     }
                 }
             }
@@ -298,6 +325,21 @@ impl ServiceProtocol for PingHandler {
             Some(())
         } else {
             None
+        }
+    }
+}
+
+async fn check_ping_timeout(
+    context: &ProtocolContext,
+    id: SessionId,
+    status: &PingStatus,
+    timeout: Duration,
+) {
+    if status.processing && status.elapsed() >= timeout {
+        debug!("Ping timeout, {:?}", id);
+        if let Err(err) = async_disconnect_with_message(context.control(), id, "ping timeout").await
+        {
+            debug!("Disconnect failed {:?}, error: {:?}", id, err);
         }
     }
 }

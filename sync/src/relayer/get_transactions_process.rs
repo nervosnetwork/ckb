@@ -74,7 +74,20 @@ impl<'a> GetTransactionsProcess<'a> {
                 }
             };
 
-            fetch_txs_with_cycles
+            let fetched = fetch_txs_with_cycles;
+            // The pool accepts a HashSet, so its result order is unspecified.
+            // Fix it only for seeded simulation before splitting reply batches.
+            #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+            let fetched = if self.relayer.shared().state().simulation_clock_active() {
+                let mut sorted = fetched;
+                sorted.sort_unstable_by(|(a, _), (b, _)| {
+                    a.hash().as_slice().cmp(b.hash().as_slice())
+                });
+                sorted
+            } else {
+                fetched
+            };
+            fetched
                 .into_iter()
                 .map(|(tx, cycles)| {
                     packed::RelayTransaction::new_builder()

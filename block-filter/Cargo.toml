@@ -18,3 +18,7 @@ ckb-logger.workspace = true
 ckb-types.workspace = true
 ckb-stop-handler.workspace = true
 ckb-async-runtime.workspace = true
+ckb-systemtime = { workspace = true, optional = true }
+
+[features]
+simulation = ["dep:ckb-systemtime", "ckb-systemtime/simulation"]

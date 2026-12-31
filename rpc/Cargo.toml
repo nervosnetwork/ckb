@@ -9,6 +9,9 @@ homepage = "https://github.com/nervosnetwork/ckb"
 repository = "https://github.com/nervosnetwork/ckb"
 rust-version = "1.95.0"
 
+[features]
+simulation = []
+
 [dependencies]
 ckb-chain-spec.workspace = true
 ckb-types.workspace = true

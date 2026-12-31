@@ -166,11 +166,6 @@ impl SharedBuilder {
     /// Generates the SharedBuilder with temp db
     /// NOTICE: this is only used in testing
     pub fn with_temp_db() -> Self {
-        use std::{
-            borrow::Borrow,
-            sync::atomic::{AtomicUsize, Ordering},
-        };
-
         // once #[thread_local] is stable
         // #[thread_local]
         // static RUNTIME_HANDLE: unsync::OnceCell<...
@@ -179,6 +174,19 @@ impl SharedBuilder {
             // on windows the runtime in thread_local will get stuck when dropping
             static RUNTIME_HANDLE: std::cell::OnceCell<Handle> = const { std::cell::OnceCell::new() };
         }
+
+        RUNTIME_HANDLE.with(|runtime| {
+            Self::with_temp_db_and_handle(runtime.get_or_init(new_background_runtime).clone())
+        })
+    }
+
+    /// Builds a temporary test database on a caller-supplied runtime without
+    /// starting the default background runtime.
+    pub fn with_temp_db_and_handle(async_handle: Handle) -> Self {
+        use std::{
+            borrow::Borrow,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
 
         static DB_COUNT: AtomicUsize = AtomicUsize::new(0);
         static TMP_DIR: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
@@ -194,7 +202,7 @@ impl SharedBuilder {
             RocksDB::open_in(db_dir, COLUMNS)
         };
 
-        RUNTIME_HANDLE.with(|runtime| SharedBuilder {
+        SharedBuilder {
             db,
             ancient_path: None,
             consensus: Consensus::default(),
@@ -203,11 +211,11 @@ impl SharedBuilder {
             store_config: None,
             sync_config: None,
             block_assembler_config: None,
-            async_handle: runtime.get_or_init(new_background_runtime).clone(),
+            async_handle,
             fee_estimator_config: None,
 
             header_map_tmp_dir: None,
-        })
+        }
     }
 }
 

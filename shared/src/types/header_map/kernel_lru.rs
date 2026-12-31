@@ -39,6 +39,52 @@ where
     stats: Mutex<HeaderMapKernelStats>,
 }
 
+#[cfg(all(test, feature = "simulation"))]
+mod simulation_tests {
+    use super::{HeaderMapKernel, KeyValueBackend};
+    use crate::types::{HeaderIndexView, header_map::backend_sled::SledBackend};
+    use ckb_types::{U256, core::HeaderBuilder};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    #[test]
+    fn spills_headers_in_single_thread_simulation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        ckb_systemtime::with_simulation_clock(
+            || Some(1),
+            || {
+                runtime.block_on(async {
+                    let map = HeaderMapKernel::<SledBackend>::new(
+                        None::<&std::path::Path>,
+                        1,
+                        Arc::new(AtomicBool::new(false)),
+                    );
+                    let first: HeaderIndexView = (
+                        HeaderBuilder::default().timestamp(1u64).build(),
+                        U256::zero(),
+                    )
+                        .into();
+                    let second: HeaderIndexView = (
+                        HeaderBuilder::default().timestamp(2u64).build(),
+                        U256::zero(),
+                    )
+                        .into();
+                    let first_hash = first.hash();
+                    let second_hash = second.hash();
+                    map.insert(first);
+                    map.insert(second);
+                    map.limit_memory();
+                    assert_eq!(map.backend.len(), 1);
+                    assert!(map.get(&first_hash).is_some());
+                    assert!(map.get(&second_hash).is_some());
+                })
+            },
+        );
+    }
+}
+
 #[cfg(feature = "stats")]
 #[derive(Default)]
 struct HeaderMapKernelStats {
@@ -199,7 +245,7 @@ where
     pub(super) fn evict(&self, values: &[HeaderIndexView]) {
         // If IBD is not finished, don't shrink memory map
         let allow_shrink_to_fit = self.ibd_finished.load(Ordering::Acquire);
-        tokio::task::block_in_place(|| {
+        let evict = || {
             // The lock is taken per chunk to bound how long `remove` and backend reads in `get`
             // wait for the backend write.
             for chunk in values.chunks(EVICT_CHUNK_SIZE) {
@@ -222,7 +268,12 @@ where
                     self.backend.remove_no_return(&hash);
                 }
             }
-        });
+        };
+        #[cfg(feature = "simulation")]
+        if ckb_systemtime::simulation_clock_active() {
+            return evict();
+        }
+        tokio::task::block_in_place(evict)
     }
 
     #[cfg(feature = "stats")]

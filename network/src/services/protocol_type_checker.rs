@@ -13,7 +13,7 @@ use crate::{
     network::{DIAL_HANG_TIMEOUT, disconnect_session, disconnect_with_message},
 };
 use ckb_logger::debug;
-use ckb_systemtime::{Duration, Instant};
+use ckb_systemtime::Duration;
 use futures::{Future, StreamExt};
 use p2p::runtime::{Interval, MissedTickBehavior};
 use p2p::service::ServiceControl;
@@ -82,7 +82,7 @@ impl ProtocolTypeCheckerService {
     }
 
     pub(crate) fn check_protocol_type(&self) {
-        let now = Instant::now();
+        let now = crate::monotonic_now();
         self.network_state
             .prune_expired_pending_feelers(now, DIAL_HANG_TIMEOUT);
         self.network_state.with_peer_registry(|reg| {

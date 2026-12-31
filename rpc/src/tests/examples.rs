@@ -311,7 +311,7 @@ impl RpcTestSuite {
 /// Edit `around_rpc_example`.
 #[test]
 fn test_rpc_examples() {
-    let suite = setup_rpc_test_suite(TARGET_HEIGHT, None);
+    let suite = setup_rpc_test_suite(TARGET_HEIGHT, None, true);
     suite.send_example_transaction();
     for example in collect_rpc_examples().expect("collect RPC examples") {
         println!("Test RPC Example {}", example.request);

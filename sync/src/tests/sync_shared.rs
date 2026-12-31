@@ -362,8 +362,6 @@ fn test_insert_child_block_with_stored_but_unverified_parent() {
         Arc::new(parent)
     };
 
-    let _logger = ckb_logger_service::init_for_test("info,ckb-chain=debug").expect("init log");
-
     let parent_hash = parent.header().hash();
     let child = Arc::new(block);
     let child_hash = child.header().hash();

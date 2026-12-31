@@ -20,6 +20,98 @@ GRCOV_EXCL_STOP  = ^\s*\)(;)?$$
 GRCOV_EXCL_LINE = \s*(((log|ckg_logger)::)?(trace|debug|info|warn|error)|(debug_)?assert(_eq|_ne|_error_eq))!\(.*\)(;)?$$
 
 ##@ Testing
+DST_SYNC := relayer::tests::turmoil::
+DST_MATRIX := $(DST_SYNC)failover::sync_relay_failover_matrix
+DST_TRACE_LOAD := $(DST_SYNC)trace_case::protocol_traces_under_load
+DST_TRACE_SOAK := $(DST_SYNC)trace_case::seeded_protocol_soak
+DST_FANOUT := $(DST_SYNC)failover::continuous::soak::ten_node_teardown
+DST_RUNNER_LOAD := standalone_runner_replays_under_load
+# The P2P workflow runs the CLI suite serially and these stress tests separately.
+DST_HEAVY := (package(=ckb-dst) & (binary(=cli) | (binary(=runner) & test(=$(DST_RUNNER_LOAD))))) | \
+             (package(=ckb-sync) & (test(=$(DST_MATRIX)) | test(=$(DST_TRACE_LOAD)) | test(=$(DST_TRACE_SOAK)) | test(=$(DST_FANOUT))))
+DST_EXPLORE := explore::
+DST_CORPUS := $(addprefix $(DST_EXPLORE),replay_ corpus_)
+DST_REPLAY := replay:: $(DST_CORPUS)
+DST_TRACES := trace_case::regression_traces relay_consumes_unknown_parents_after_disconnect failover:: seeded_two_nodes_replay_across_processes sync_and_relay_node_replays_across_processes relay_simulation_replays_across_processes sync_simulation_replays_across_processes
+DST_SERVICE := two_node_trace_ two_simulated_nodes_ simulated_node_persists_ simulated_node_cleans_ sync_and_relay_complete_ sync_recovers_ sync_retries_lost_
+DST_EXPERIMENT := controlled_block_sync_replays_across_processes
+
+.PHONY: test-dst-p2p test-dst-p2p-fast test-dst-p2p-replay test-dst-p2p-traces test-dst-p2p-integration test-dst-p2p-experimental
+test-dst-p2p: ## Run all P2P simulation layers sequentially
+	$(MAKE) test-dst-p2p-fast
+	$(MAKE) test-dst-p2p-replay
+	$(MAKE) test-dst-p2p-traces
+	$(MAKE) test-dst-p2p-integration
+	$(MAKE) test-dst-p2p-experimental
+	$(MAKE) test-dst-p2p-explore
+
+.PHONY: test-dst-p2p-explore
+test-dst-p2p-explore: ## Generate seeded Sync and Relay faults and check recovery
+	cargo test -p ckb-sync --lib $(DST_SYNC)$(DST_EXPLORE) -- --test-threads=1 $(foreach t,$(DST_CORPUS),--skip $(DST_SYNC)$(t))
+
+.PHONY: test-dst-p2p-load
+test-dst-p2p-load: ## Compare fresh runner processes while four scenarios run concurrently
+	cargo test --locked -p ckb-dst --test runner -- --exact $(DST_RUNNER_LOAD) --ignored --nocapture
+
+.PHONY: test-dst-p2p-matrix
+test-dst-p2p-matrix: ## Exercise the full Sync and Relay failover matrix
+	cargo test --locked -p ckb-sync --lib -- --exact $(DST_MATRIX) --ignored --nocapture
+
+.PHONY: test-dst-p2p-trace-load
+test-dst-p2p-trace-load: ## Compare four protocol traces across eight concurrent rounds
+	cargo test --locked -p ckb-sync --lib -- --exact $(DST_TRACE_LOAD) --ignored --nocapture
+
+.PHONY: test-dst-p2p-trace-soak
+test-dst-p2p-trace-soak: ## Explore seeded failover and delayed Relay callbacks across processes
+	cargo test --locked -p ckb-sync --lib -- --exact $(DST_TRACE_SOAK) --ignored --nocapture
+
+.PHONY: test-dst-p2p-fanout-soak
+test-dst-p2p-fanout-soak: ## Check ten-node teardown across ten seeds in one process
+	cargo test --locked -p ckb-sync --lib -- --exact $(DST_FANOUT) --ignored --nocapture
+
+.PHONY: test-dst-p2p-soak
+test-dst-p2p-soak: ## Check resource growth across fixed and mixed three-node simulations in one process
+	cargo run -p ckb-dst -- --soak 64 7
+	cargo run -p ckb-dst -- --soak-mixed 32 7
+
+test-dst-p2p-fast: ## Check clocks, peer selection and protocol handlers
+	cargo run --locked -p ckb-dst -- check-isolation
+	cargo test -p ckb-dst --bin ckb-dst soak::tests
+	cargo test -p ckb-tx-pool --lib service::tests::
+	cargo test -p ckb-tx-pool --features simulation --lib service::tests::
+	cargo test -p ckb-systemtime --features simulation --lib simulation_tests:: -- --test-threads=1
+	cargo test -p ckb-shared --features simulation --lib spills_headers_in_single_thread_simulation -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib -- --test-threads=1 simulation_rng_tests:: network::simulation_lifecycle::
+	cargo test -p ckb-network --features turmoil-transport --lib simulation_test_process:: -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib protocols::discovery::addr::simulation_tests:: -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib protocols::tests::simulation_session_order -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib protocols::ping::simulation_tests:: -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib peer_registry::simulation_tests:: -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib services::outbound_peer::simulation_tests:: -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib simulated_seed_repeats_address_selection -- --test-threads=1
+	cargo test -p ckb-sync --lib -- --test-threads=1 $(DST_SYNC) \
+		synchronizer::block_fetch_cmd_tests:: tests::types::inflight_noops_do_not_read_the_clock \
+		tests::synchronizer::functions::inline_download_respects_min_work_and_assume_valid_target \
+		$(foreach t,$(DST_EXPLORE) $(DST_REPLAY) $(DST_TRACES) $(DST_SERVICE) $(DST_EXPERIMENT),--skip $(DST_SYNC)$(t))
+	cargo test -p ckb-sync --features simulation --test simulation_api
+	cargo test -p ckb-dst --test runner -- standalone_runner_rejects_invalid checkpoints_ runner_failure_requires_comparable_evidence
+
+test-dst-p2p-replay: ## Replay recorded sessions and the regression corpus
+	cargo test -p ckb-sync --lib -- --test-threads=1 $(addprefix $(DST_SYNC),$(DST_REPLAY))
+	cargo test --locked -p ckb-dst --bin ckb-dst tools::
+	cargo test --locked -p ckb-dst --test cli -- --include-ignored --test-threads=1
+
+test-dst-p2p-traces: ## Compare selected events from independent seeded runs
+	cargo test -p ckb-sync --lib -- --test-threads=1 $(addprefix $(DST_SYNC),$(DST_TRACES))
+
+test-dst-p2p-integration: ## Exercise Tentacle, services and the standalone runner
+	cargo test -p ckb-network --features turmoil-transport --lib protocols::tests::turmoil:: -- --test-threads=1
+	cargo test -p ckb-sync --lib -- --test-threads=1 $(addprefix $(DST_SYNC),$(DST_SERVICE)) relayer::tests::tentacle_turmoil::
+	cargo test -p ckb-dst --test runner -- --test-threads=1 standalone_runner_exercises_p2p_scenarios standalone_runner_exercises_mixed_forks standalone_runner_releases_temporary_databases protocol_trace
+
+test-dst-p2p-experimental: ## Check the controlled block queue model separately
+	cargo test -p ckb-sync --lib $(DST_SYNC)$(DST_EXPERIMENT) -- --test-threads=1
+
 .PHONY: doc-test
 doc-test: ## Run doc tests
 	cargo test --all --doc
@@ -29,8 +121,8 @@ cli-test: prod # Run ckb command line usage bats test
 	./ckb-bin/src/tests/bats_tests/cli_test.sh
 
 .PHONY: test
-test: ## Run all tests, including some tests can be time-consuming to execute (tagged with [ignore])
-	cargo nextest run ${VERBOSE} --features ${CKB_FEATURES} --workspace --no-fail-fast --hide-progress-bar --success-output immediate-final --failure-output immediate-final --run-ignored all
+test: ## Run workspace tests including ignored tests except dedicated DST workloads
+	cargo nextest run ${VERBOSE} --features ${CKB_FEATURES} --workspace --no-fail-fast --hide-progress-bar --success-output immediate-final --failure-output immediate-final --run-ignored all -E 'not ($(DST_HEAVY))'
 	$(MAKE) doc-test
 
 .PHONY: quick-test

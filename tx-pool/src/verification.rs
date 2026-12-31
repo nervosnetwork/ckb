@@ -23,7 +23,15 @@ use ckb_verification::{
 };
 use futures_util::FutureExt;
 use std::{future::Future, panic::AssertUnwindSafe, sync::Arc, time::Duration};
-use tokio::{sync::watch, task::block_in_place};
+use tokio::sync::watch;
+
+fn block_in_place<F: FnOnce() -> R, R>(f: F) -> R {
+    #[cfg(feature = "simulation")]
+    if ckb_systemtime::simulation_clock_active() {
+        return f();
+    }
+    tokio::task::block_in_place(f)
+}
 
 fn classify_verification_error(error: ckb_error::Error) -> Reject {
     let strict_only = error

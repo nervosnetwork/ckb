@@ -158,25 +158,23 @@ impl RpcTestSuite {
     fn wait_block_template_array_ge(&self, field: &str, size: usize) {
         use std::{thread::sleep, time::Duration};
 
-        let mut response = self.rpc(&RpcTestRequest {
-            id: 42,
-            jsonrpc: "2.0".to_string(),
-            method: "get_block_template".to_string(),
-            params: vec![],
-        });
-
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
-            if response.result[field].as_array().unwrap().len() < size {
-                sleep(Duration::from_millis(400));
-                response = self.rpc(&RpcTestRequest {
-                    id: 42,
-                    jsonrpc: "2.0".to_string(),
-                    method: "get_block_template".to_string(),
-                    params: vec![],
-                });
-            } else {
-                break;
+            let response = self.rpc(&RpcTestRequest {
+                id: 42,
+                jsonrpc: "2.0".to_string(),
+                method: "get_block_template".to_string(),
+                params: vec![],
+            });
+            let values = response.result[field].as_array().unwrap();
+            if values.len() >= size {
+                return;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected at least {size} entries in {field}, got {values:?}"
+            );
+            sleep(Duration::from_millis(400));
         }
     }
 }
@@ -229,7 +227,7 @@ fn always_success_transaction() -> TransactionView {
 
 // setup a chain with 20 blocks and enable `Chain`, `Miner` and `Pool` rpc modules for unit test.
 fn setup(consensus: Consensus) -> RpcTestSuite {
-    setup_rpc_test_suite(20, Some(consensus))
+    setup_rpc_test_suite(20, Some(consensus), true)
 }
 
 // Shut down background tasks to release `Arc<Shared>` and allow temp dir cleanup.
