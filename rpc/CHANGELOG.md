@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/nervosnetwork/ckb/compare/ckb-rpc-v1.3.1...ckb-rpc-v1.4.0) - 2026-12-28
+
+### Added
+
+- *(tx-pool)* bound network and dry-run verification CPU time (by @zhangsoledad)
+
+### Changed
+
+- *(test)* move inline unit tests into dedicated modules (by @chenyukang)
+
+### Fixed
+
+- *(tx-pool)* handle transaction verification panics (by @mohanson)
+- *(verification)* report a missing ancestor instead of panicking on median time (by @chenyukang)
+- *(rpc)* reject non-main-chain blocks in transaction proof verification (by @Officeyutong)
+- *(script)* use strict validation mode in tx pool and update ckb-vm to 0.24.16 (by @mohanson)
+- *(relay)* attribute malformed BlockProposal txs to the sending peer (by @chenyukang)
+
+### Contributors
+
+- @mohanson
+- @chenyukang
+- @Officeyutong
+- @zhangsoledad
+
 ## [1.3.1](https://github.com/nervosnetwork/ckb/compare/ckb-rpc-v1.3.0...ckb-rpc-v1.3.1) - 2026-09-28
 
 ### Fixed
