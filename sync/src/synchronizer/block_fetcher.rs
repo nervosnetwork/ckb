@@ -22,13 +22,13 @@ pub struct BlockFetcher {
     ibd: IBDState,
 }
 
-fn window_end(start: BlockNumber, window: BlockNumber, best_known: BlockNumber) -> BlockNumber {
+fn window_end(start: BlockNumber, window: BlockNumber, limit: BlockNumber) -> BlockNumber {
     match start.checked_add(window) {
-        Some(end) => min(end, best_known),
+        Some(end) => min(end, limit),
         None => {
             // The requested window crosses `BlockNumber::MAX`, so every
-            // representable block up to `best_known` is inside the window.
-            best_known
+            // representable block up to `limit` is inside the window.
+            limit
         }
     }
 }
@@ -209,10 +209,9 @@ impl BlockFetcher {
             }
             .checked_add(1)?
         };
-        let mut end = min(
-            fetch_end,
-            window_end(start, BLOCK_DOWNLOAD_WINDOW, best_known.number()),
-        );
+        // Skipping stored blocks can move the window, but not the fetch limit.
+        let fetch_limit = min(fetch_end, best_known.number());
+        let mut end = window_end(start, BLOCK_DOWNLOAD_WINDOW, fetch_limit);
         if end < start {
             return None;
         }
@@ -264,7 +263,7 @@ impl BlockFetcher {
                             .set_last_common_header(self.peer, header.number_and_hash());
                     }
 
-                    end = window_end(header.number(), BLOCK_DOWNLOAD_WINDOW, best_known.number());
+                    end = window_end(header.number(), BLOCK_DOWNLOAD_WINDOW, fetch_limit);
                     break;
                 } else if status.contains(BlockStatus::BLOCK_RECEIVED) {
                     // Do not download repeatedly
