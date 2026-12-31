@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/nervosnetwork/ckb/compare/ckb-bin-v1.2.0...ckb-bin-v1.3.0) - 2026-12-28
+
+### Added
+
+- *(tx-pool)* bound network and dry-run verification CPU time (by @zhangsoledad)
+
+### Fixed
+
+- *(cli)* parse assume-valid targets without unchecked slicing (#5413) (by @chenyukang)
+
+### Contributors
+
+- @zhangsoledad
+- @chenyukang
+
 ## [1.2.0](https://github.com/nervosnetwork/ckb/compare/ckb-bin-v1.1.1...ckb-bin-v1.2.0) - 2026-07-28
 
 ### Added
