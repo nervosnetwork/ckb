@@ -58,6 +58,7 @@ const GET_HEADERS_CACHE_SIZE: usize = 10000;
 const MAX_LOCATOR_WALK_STEPS: usize = 10_000;
 // TODO: Need discussed
 const GET_HEADERS_TIMEOUT: Duration = Duration::from_secs(15);
+const NEAR_TIP_GETHEADERS_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum GetHeadersRequestKind {
@@ -165,6 +166,7 @@ pub struct HeadersSyncController {
     pub(crate) last_updated_tip_ts: u64,
 
     pub(crate) is_close_to_the_end: bool,
+    last_near_tip_probe: Option<Instant>,
 }
 
 impl HeadersSyncController {
@@ -182,6 +184,7 @@ impl HeadersSyncController {
             last_updated_ts,
             last_updated_tip_ts,
             is_close_to_the_end,
+            last_near_tip_probe: None,
         }
     }
 
@@ -194,6 +197,7 @@ impl HeadersSyncController {
             last_updated_ts: started_ts,
             last_updated_tip_ts: started_tip_ts,
             is_close_to_the_end: false,
+            last_near_tip_probe: Some(Instant::now()),
         }
     }
 
@@ -201,6 +205,15 @@ impl HeadersSyncController {
     // wrong_self_convention allows is_* to take &mut self
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn is_timeout(&mut self, now_tip_ts: u64, now: u64) -> Option<bool> {
+        self.is_timeout_at(now_tip_ts, now, Instant::now())
+    }
+
+    pub(crate) fn is_timeout_at(
+        &mut self,
+        now_tip_ts: u64,
+        now: u64,
+        monotonic_now: Instant,
+    ) -> Option<bool> {
         let inspect_window = HEADERS_DOWNLOAD_INSPECT_WINDOW;
         let expected_headers_per_sec = HEADERS_DOWNLOAD_HEADERS_PER_SECOND;
         let tolerable_bias = HEADERS_DOWNLOAD_TOLERABLE_BIAS_FOR_SINGLE_SAMPLE;
@@ -224,14 +237,12 @@ impl HeadersSyncController {
                 );
                 None
             } else {
-                // ignore timeout because the tip already almost reach the real time;
-                // we can sync to the estimated tip in 1 inspect window by the slowest speed that we can accept.
-                Some(false)
+                self.near_tip_probe(monotonic_now)
             }
         } else if expected_before_finished < inspect_window {
             self.is_close_to_the_end = true;
             trace!("headers-sync: ignore timeout because the tip almost reaches the real time");
-            Some(false)
+            self.near_tip_probe(monotonic_now)
         } else {
             let spent_since_last_updated = now.saturating_sub(self.last_updated_ts);
 
@@ -276,6 +287,16 @@ impl HeadersSyncController {
                     }
                 }
             }
+        }
+    }
+
+    fn near_tip_probe(&mut self, now: Instant) -> Option<bool> {
+        let last = self.last_near_tip_probe.get_or_insert(now);
+        if now.saturating_duration_since(*last) >= NEAR_TIP_GETHEADERS_RETRY_INTERVAL {
+            *last = now;
+            None
+        } else {
+            Some(false)
         }
     }
 }
@@ -2464,3 +2485,7 @@ pub(crate) fn post_sync_process(
         debug!("Receive {} from {}, {}", item_name, peer, status);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/near_tip_recovery.rs"]
+mod near_tip_recovery_tests;
