@@ -181,6 +181,37 @@ fn test_epoch_number() {
 }
 
 #[test]
+fn full_block_with_height_outside_its_parent_epoch_is_rejected() {
+    use crate::ContextualBlockVerifier;
+    use ckb_types::utilities::merkle_mountain_range::ChainRootMMR;
+    use ckb_verification::{HeaderError, HeaderErrorKind};
+
+    let (_chain, shared) = start_chain(None);
+    let consensus = shared.consensus();
+    let epoch = consensus.genesis_epoch_ext();
+    let block = BlockBuilder::default()
+        .parent_hash(consensus.genesis_block().hash())
+        .number(epoch.start_number() + epoch.length())
+        .epoch(epoch.number_with_fraction(1))
+        .compact_target(epoch.compact_target())
+        .build();
+    let txn = shared.store().begin_transaction();
+    let mmr = ChainRootMMR::new(1, &txn);
+    let verifier = ContextualBlockVerifier::new(
+        dummy_context(&shared),
+        shared.async_handle(),
+        Switch::NONE,
+        shared.txs_verify_cache(),
+        &mmr,
+    );
+    let error = verifier.verify(&[], &block).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<HeaderError>().unwrap().kind(),
+        HeaderErrorKind::Epoch
+    );
+}
+
+#[test]
 fn test_epoch_difficulty() {
     let mut epoch = EpochExt::default();
     epoch.set_compact_target(DIFF_TWO);

@@ -7,7 +7,10 @@ use ckb_dao::DaoCalculator;
 use ckb_dao_utils::DaoError;
 use ckb_error::Error;
 #[cfg(not(target_family = "wasm"))]
-use ckb_script::ChunkCommand;
+use ckb_script::{
+    Scheduler, SchedulerRunner,
+    types::{DebugPrinter, Machine},
+};
 use ckb_script::{ScriptError, TransactionScriptsVerifier};
 use ckb_traits::{
     CellDataProvider, EpochProvider, ExtensionProvider, HeaderFieldsProvider, HeaderProvider,
@@ -128,6 +131,11 @@ where
         }
     }
 
+    /// Returns the cached cycle count when an entry is present, without executing the script.
+    ///
+    /// Cached results are deliberately not bound to the VM version selected for the current
+    /// epoch; see `ckb_verification::cache::TxVerificationCache` for the reasoning and for what
+    /// a future semantic-changing hardfork has to account for.
     fn verify(&self, max_cycles: Cycle) -> Result<Cycle, Error> {
         match self.cached_cycles {
             Some(cycles) if cycles <= max_cycles => Ok(cycles),
@@ -139,21 +147,14 @@ where
     }
 
     #[cfg(not(target_family = "wasm"))]
-    async fn resumable_verify_with_signal(
+    async fn verify_with_runner(
         &self,
         max_cycles: Cycle,
-        command_rx: &mut tokio::sync::watch::Receiver<ChunkCommand>,
-    ) -> Result<Cycle, Error> {
+        runner: &mut impl SchedulerRunner<Scheduler<DL, DebugPrinter, Machine>>,
+    ) -> Result<Option<Cycle>, Error> {
         match self.cached_cycles {
-            Some(cycles) if cycles <= max_cycles => Ok(cycles),
-            Some(_) => Err(ScriptError::ExceededMaximumCycles(max_cycles)
-                .unknown_source()
-                .into()),
-            None => {
-                self.inner
-                    .resumable_verify_with_signal(max_cycles, command_rx)
-                    .await
-            }
+            Some(_) => self.verify(max_cycles).map(Some),
+            None => self.inner.verify_with_runner(max_cycles, runner).await,
         }
     }
 }
@@ -224,6 +225,12 @@ where
         }
     }
 
+    /// Sets the validation mode for script VMs without changing cached-cycle reuse.
+    pub fn with_validation_mode(mut self, validation_mode: ckb_script::ValidationMode) -> Self {
+        self.script.inner = self.script.inner.with_validation_mode(validation_mode);
+        self
+    }
+
     /// Perform context-dependent verification.
     ///
     /// skip script verify will result in the return value cycle always is zero
@@ -239,22 +246,25 @@ where
         Ok(Completed { cycles, fee })
     }
 
-    /// Perform context-dependent verification with command
-    /// The verification will be interrupted when receiving a Suspend command
+    /// Verify contextual rules and cached cycles, delegating uncached VM execution.
+    /// Returns `None` if the runner stops verification.
     #[cfg(not(target_family = "wasm"))]
-    pub async fn verify_with_pause(
-        &self,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "the explicit Send bound is needed by tx-pool worker futures"
+    )]
+    pub fn verify_with_runner<'a>(
+        &'a self,
         max_cycles: Cycle,
-        command_rx: &mut tokio::sync::watch::Receiver<ChunkCommand>,
-    ) -> Result<Completed, Error> {
-        self.time_relative.verify()?;
-        self.capacity.verify()?;
-        let fee = self.fee_calculator.transaction_fee()?;
-        let cycles = self
-            .script
-            .resumable_verify_with_signal(max_cycles, command_rx)
-            .await?;
-        Ok(Completed { cycles, fee })
+        runner: &'a mut impl SchedulerRunner<Scheduler<DL, DebugPrinter, Machine>>,
+    ) -> impl std::future::Future<Output = Result<Option<Completed>, Error>> + Send + 'a {
+        async move {
+            self.time_relative.verify()?;
+            self.capacity.verify()?;
+            let fee = self.fee_calculator.transaction_fee()?;
+            let cycles = self.script.verify_with_runner(max_cycles, runner).await?;
+            Ok(cycles.map(|cycles| Completed { cycles, fee }))
+        }
     }
 }
 
@@ -675,6 +685,11 @@ impl<DL: HeaderFieldsProvider> SinceVerifier<DL> {
         let median_block_count = self.consensus.median_time_block_count();
         self.data_loader
             .block_median_time(block_hash, median_block_count)
+            // The ancestors of a block under contextual verification are on the main chain, so
+            // this walk cannot step past a header the node has dropped. A miss here means the
+            // store lost data, not that a peer fed us an incomplete chain; that case is handled
+            // by `TimestampVerifier`, which reports it as temporarily unverifiable.
+            .expect("ancestor headers of a verified block must be stored")
     }
 
     fn verify_absolute_lock(&self, index: usize, since: Since) -> Result<(), Error> {

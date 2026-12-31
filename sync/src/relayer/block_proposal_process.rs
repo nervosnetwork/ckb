@@ -1,16 +1,26 @@
 use crate::relayer::Relayer;
 use crate::{Status, StatusCode};
 use ckb_logger::warn_target;
+use ckb_network::PeerIndex;
 use ckb_types::{core, packed, prelude::*};
 
 pub struct BlockProposalProcess<'a> {
     message: packed::BlockProposalReader<'a>,
     relayer: &'a Relayer,
+    peer: PeerIndex,
 }
 
 impl<'a> BlockProposalProcess<'a> {
-    pub fn new(message: packed::BlockProposalReader<'a>, relayer: &'a Relayer) -> Self {
-        BlockProposalProcess { message, relayer }
+    pub fn new(
+        message: packed::BlockProposalReader<'a>,
+        relayer: &'a Relayer,
+        peer: PeerIndex,
+    ) -> Self {
+        BlockProposalProcess {
+            message,
+            relayer,
+            peer,
+        }
     }
 
     pub async fn execute(self) -> Status {
@@ -40,6 +50,9 @@ impl<'a> BlockProposalProcess<'a> {
                 ));
             }
         }
+        if !self.message.check_data() {
+            return StatusCode::ProtocolMessageIsMalformed.with_context("BlockProposal is invalid");
+        }
 
         let unknown_txs: Vec<core::TransactionView> = self
             .message
@@ -60,7 +73,21 @@ impl<'a> BlockProposalProcess<'a> {
         let removes = sync_state.remove_inflight_proposals(&proposals);
         let mut asked_txs = Vec::new();
         for (previously_in, tx) in removes.into_iter().zip(unknown_txs) {
-            if previously_in {
+            if !previously_in {
+                continue;
+            }
+            let hash = tx.hash();
+            let witness_hash = tx.witness_hash();
+            if sync_state.is_rejected_tx_variant(&hash, &witness_hash) {
+                let peers = sync_state
+                    .unknown_tx_hashes()
+                    .get_priority(&hash)
+                    .map(|priority| priority.other_peers(self.peer))
+                    .unwrap_or_default();
+                sync_state.mark_as_known_tx(hash.clone());
+                sync_state.add_tx_fallback_peers(hash.clone(), peers);
+                sync_state.reject_tx_variant(hash, witness_hash, self.peer);
+            } else {
                 asked_txs.push(tx);
             }
         }
@@ -70,8 +97,7 @@ impl<'a> BlockProposalProcess<'a> {
         }
 
         let tx_pool = self.relayer.shared.shared().tx_pool_controller();
-        // Consuming the inflight request allows a fresh request on admission failure.
-        // Serialize the non-blocking try_send and known update with Relay and pool rejections.
+        // Serialize non-blocking admission and the known update with relay and pool rejections.
         let mut pending = sync_state.unknown_tx_hashes();
         let mut known = sync_state.tx_filter();
         asked_txs.retain(|tx| !known.contains(&tx.hash()));
@@ -79,7 +105,15 @@ impl<'a> BlockProposalProcess<'a> {
             return Status::ignored();
         }
         let hashes: Vec<_> = asked_txs.iter().map(core::TransactionView::hash).collect();
-        match tx_pool.notify_txs(asked_txs) {
+        // Verification may complete as soon as the pool receives the message.
+        for hash in &hashes {
+            let peers = pending
+                .get_priority(hash)
+                .map(|priority| priority.other_peers(self.peer))
+                .unwrap_or_default();
+            sync_state.add_tx_fallback_peers(hash.clone(), peers);
+        }
+        match tx_pool.try_notify_remote_txs(asked_txs, self.peer) {
             Ok(()) => {
                 for hash in hashes {
                     pending.remove(&hash);
@@ -87,6 +121,10 @@ impl<'a> BlockProposalProcess<'a> {
                 }
             }
             Err(err) => {
+                // Keep the original announcers available for a fresh request.
+                for hash in hashes {
+                    sync_state.remove_tx_fallback_peers(&hash);
+                }
                 drop(known);
                 drop(pending);
                 warn_target!(
