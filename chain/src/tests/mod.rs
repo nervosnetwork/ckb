@@ -5,6 +5,7 @@ mod delay_verify;
 mod dep_cell;
 mod epoch_index;
 mod find_fork;
+mod init_load_unverified;
 mod load_code_with_snapshot;
 mod load_input_cell_data;
 mod load_input_data_hash_cell;

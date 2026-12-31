@@ -6,10 +6,10 @@ use ckb_db_schema::COLUMN_NUMBER_HASH;
 use ckb_logger::{error, info};
 use ckb_shared::Shared;
 use ckb_stop_handler::has_received_stop_signal;
-use ckb_store::ChainStore;
+use ckb_store::{ChainDB, ChainStore};
 use ckb_types::core::{BlockNumber, BlockView};
 use ckb_types::packed;
-use ckb_types::prelude::{Entity, FromSliceShouldBeOk, Reader};
+use ckb_types::prelude::{FromSliceShouldBeOk, Reader};
 use std::cmp;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -33,31 +33,6 @@ impl InitLoadUnverified {
         }
     }
 
-    fn find_unverified_block_hashes(&self, check_unverified_number: u64) -> Vec<packed::Byte32> {
-        let pack_number: packed::Uint64 = check_unverified_number.into();
-        let prefix = pack_number.as_slice();
-
-        // If a block has `COLUMN_NUMBER_HASH` but not `BlockExt`,
-        // it indicates an unverified block inserted during the last shutdown.
-        let unverified_hashes: Vec<packed::Byte32> = self
-            .shared
-            .store()
-            .get_iter(
-                COLUMN_NUMBER_HASH,
-                IteratorMode::From(prefix, Direction::Forward),
-            )
-            .take_while(|(key, _)| key.starts_with(prefix))
-            .map(|(key_number_hash, _v)| {
-                let reader =
-                    packed::NumberHashReader::from_slice_should_be_ok(key_number_hash.as_ref());
-
-                reader.block_hash().to_entity()
-            })
-            .filter(|hash| self.shared.store().get_block_ext(hash).is_none())
-            .collect::<Vec<packed::Byte32>>();
-        unverified_hashes
-    }
-
     pub(crate) fn start(&self) {
         info!(
             "finding unverified blocks, current tip: {}-{}",
@@ -72,10 +47,7 @@ impl InitLoadUnverified {
         info!("find unverified blocks finished");
     }
 
-    fn find_unverified_blocks<F>(&self, f: F)
-    where
-        F: Fn(&packed::Byte32),
-    {
+    fn find_and_verify_unverified_blocks(&self) {
         let tip_number: BlockNumber = self.shared.snapshot().tip_number();
         let start_check_number = cmp::max(
             1,
@@ -90,49 +62,56 @@ impl InitLoadUnverified {
             return;
         };
 
-        for check_unverified_number in start_check_number..=end_check_number {
+        Self::scan_unverified_blocks(
+            self.shared.store(),
+            start_check_number..=end_check_number,
+            |block| {
+                if !has_received_stop_signal() {
+                    self.chain_controller
+                        .asynchronous_process_lonely_block(LonelyBlock {
+                            block: Arc::new(block),
+                            switch: None,
+                            verify_callback: None,
+                        });
+                }
+            },
+        );
+    }
+
+    pub(crate) fn scan_unverified_blocks(
+        store: &ChainDB,
+        heights: std::ops::RangeInclusive<BlockNumber>,
+        mut visit: impl FnMut(BlockView),
+    ) {
+        // Orphans can be persisted before their parents, so an empty height cannot
+        // terminate the scan. Heights are little-endian, requiring a seek per height.
+        let mut iter = store.get_iter(COLUMN_NUMBER_HASH, IteratorMode::Start);
+        for number in heights {
             if has_received_stop_signal() {
                 info!("init_unverified_blocks thread received exit signal, exit now");
                 return;
             }
 
-            // start checking `check_unverified_number` have COLUMN_NUMBER_HASH value in db?
-            let unverified_hashes: Vec<packed::Byte32> =
-                self.find_unverified_block_hashes(check_unverified_number);
-
-            if check_unverified_number > tip_number && unverified_hashes.is_empty() {
-                info!(
-                    "no unverified blocks found after tip, current tip: {}-{}",
-                    tip_number,
-                    self.shared.snapshot().tip_hash()
-                );
-                return;
-            }
-
-            for unverified_hash in unverified_hashes {
-                f(&unverified_hash);
+            let prefix = number.to_le_bytes();
+            iter.set_mode(IteratorMode::From(&prefix, Direction::Forward));
+            for (key, _) in iter
+                .by_ref()
+                .take_while(|(key, _)| key.starts_with(&prefix))
+            {
+                let hash = packed::NumberHashReader::from_slice_should_be_ok(&key)
+                    .block_hash()
+                    .to_entity();
+                // Receipt writes the number/hash entry before verification writes BlockExt.
+                if store.get_block_ext(&hash).is_some() {
+                    continue;
+                }
+                // A candidate may have been deleted since the index iterator opened.
+                // Read all its parts from one fresh snapshot, bypassing cached headers.
+                let block = store.get_snapshot().get_unfrozen_block(&hash);
+                if let Some(block) = block {
+                    visit(block);
+                }
             }
         }
-    }
-
-    fn find_and_verify_unverified_blocks(&self) {
-        self.find_unverified_blocks(|unverified_hash| {
-            let unverified_block: BlockView = self
-                .shared
-                .store()
-                .get_block(unverified_hash)
-                .expect("unverified block must be in db");
-
-            if has_received_stop_signal() {
-                return;
-            }
-
-            self.chain_controller
-                .asynchronous_process_lonely_block(LonelyBlock {
-                    block: Arc::new(unverified_block),
-                    switch: None,
-                    verify_callback: None,
-                });
-        });
     }
 }
