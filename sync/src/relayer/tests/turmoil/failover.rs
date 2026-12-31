@@ -19,7 +19,10 @@ struct Node {
 
 // Chain workers run on OS threads. Wait in wall time without advancing the
 // simulated clock or preventing the host from servicing notifications.
-async fn wait_for_chain_worker(stage: &'static str, ready: impl Fn() -> bool + Send + 'static) {
+pub(super) async fn wait_for_chain_worker(
+    stage: &'static str,
+    ready: impl Fn() -> bool + Send + 'static,
+) {
     if ready() {
         return;
     }
@@ -60,6 +63,13 @@ fn chain_worker_wait_keeps_the_host_running_at_the_same_tick() {
 
 impl Node {
     async fn new(consensus: Consensus, height: u64) -> Self {
+        Self::with_held_pool(consensus, height).await.0
+    }
+
+    async fn with_held_pool(
+        consensus: Consensus,
+        height: u64,
+    ) -> (Self, ckb_tx_pool::TxPoolServiceBuilder) {
         let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
         let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db_and_handle(handle)
             .consensus(consensus)
@@ -72,7 +82,10 @@ impl Node {
             Default::default(),
             pack.take_relay_tx_receiver(),
         ));
-        Self::start(shared, chain).await
+        (
+            Self::start(shared, chain).await,
+            pack.take_tx_pool_builder(),
+        )
     }
 
     async fn start(shared: Arc<crate::SyncShared>, chain: ChainServiceScope) -> Self {
@@ -884,7 +897,9 @@ pub(super) fn joint_worker(
         serve(consensus.clone(), Source::RelayBackup(repeat_backup)),
     );
     sim.client("c", async move {
-        let mut c = Node::new(consensus, 0).await;
+        // Relay rolls back the known hash if submission fails. Keep the
+        // queue open without running verification on this synthetic body.
+        let (mut c, _pool) = Node::with_held_pool(consensus, 0).await;
         let shared = Arc::clone(c.sync.shared());
         let mut updates = shared
             .shared()

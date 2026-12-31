@@ -1074,13 +1074,24 @@ fn check_delayed_unknown_parents(seed: u64, disconnect: bool, reconnects: u8, pr
         }
         tokio::time::sleep(tick).await;
         relay.notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN).await;
-        // The context captures send attempts even when A has disconnected.
-        assert_eq!(requests(), [(a, fresh), (b, queued.clone())]);
+        // The delayed result can still enqueue A, but the request sweep
+        // must discard disconnected candidates, including fallback peers.
+        if disconnect {
+            assert_eq!(requests(), [(b, queued.clone())]);
+            assert!(state.unknown_tx_hashes().get_priority(&fresh).is_none());
+        } else {
+            assert_eq!(requests(), [(a, fresh), (b, queued.clone())]);
+        }
         let retry = ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE + tick;
         tokio::time::sleep(retry).await;
         relay.notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN).await;
-        assert_eq!(requests(), [(a, queued), (a, active)]);
-        assert_eq!(state.unknown_tx_hashes().len(), 2);
+        if disconnect {
+            assert!(requests().is_empty());
+            assert!(state.unknown_tx_hashes().is_empty());
+        } else {
+            assert_eq!(requests(), [(a, queued), (a, active)]);
+            assert_eq!(state.unknown_tx_hashes().len(), 2);
+        }
         tokio::time::sleep(retry).await;
         relay.notify(protocol, ASK_FOR_TXS_TOKEN).await;
         assert!(requests().is_empty());

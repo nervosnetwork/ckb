@@ -684,6 +684,17 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) -> Option<Duratio
             };
             let missing_hash = block.block().calc_header_hash();
             let missing_number: u64 = block.block().header().raw().number().unpack();
+            // The verifier clears the received status before removing the
+            // header view. A fetch tick in that gap can re-request a delivered
+            // ancestor. Let the contiguous prefix settle at this virtual tick.
+            if missing_number > 1 {
+                let chain = Arc::clone(&shared);
+                let parent = block.block().header().raw().parent_hash().to_entity();
+                failover::wait_for_chain_worker("verified prefix cleanup", move || {
+                    chain.shared().get_block_status(&parent)
+                        .contains(ckb_shared::block_status::BlockStatus::BLOCK_VALID)
+                }).await;
+            }
             let missing_key = (missing_number, missing_hash.clone()).into();
             let original_timestamp = follower
                 .shared()
@@ -721,7 +732,11 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) -> Option<Duratio
                     let inflight = state.read_inflight_blocks();
                     let pending = inflight.inflight_state_by_block(&missing_key).expect("missing block lost during churn");
                     assert_eq!((pending.peer, pending.timestamp), (peer, original_timestamp));
-                    assert_eq!(inflight.total_inflight_count(), 1);
+                    assert_eq!(
+                        inflight.total_inflight_count(), 1,
+                        "seed={seed} expected only block {missing_number} after disconnect {churned}, peer requests: {:?}",
+                        inflight.inflight_block_by_peer(peer)
+                    );
                     block_churn += 1;
                 }
                 assert!(block_churn > 0);

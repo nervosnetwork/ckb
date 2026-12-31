@@ -372,9 +372,20 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
             }
             Some((_, reason)) = rejects.recv() => { panic!("transaction rejected: {reason:?}"); },
             _ = chain_notification.changed(), if !observe_tip && transaction.is_some() && !transaction_sent => {
-                let mut transactions = vec![transaction.clone().unwrap()];
-                transactions.extend(extra_transaction.clone());
-                shared.shared().tx_pool_controller().notify_local_txs(transactions).unwrap();
+                let pool = shared.shared().tx_pool_controller();
+                let first = transaction.clone().unwrap();
+                if let Some(second) = extra_transaction.clone() {
+                    // Concurrent verification can reverse the announcement order.
+                    // Finish both local submissions in order before the Relay tick.
+                    let pool = pool.clone();
+                    tokio::task::spawn_blocking(move || {
+                        for tx in [first, second] {
+                            pool.submit_local_tx(tx).unwrap().unwrap();
+                        }
+                    }).await?;
+                } else {
+                    pool.notify_local_txs(vec![first]).unwrap();
+                }
                 transaction_sent = true;
             }
             frame = async {

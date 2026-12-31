@@ -151,11 +151,11 @@ the filler hashes known before the next request tick to keep the three
 original requests observable. The test measures occupancy at the callback
 boundary, not sustained throughput.
 
-The current branch selects A for the third hash and as a fallback for both
-of B's hashes after timeout, even when A has disconnected. B's pending request
-keeps its owner and deadline. These assertions document the current behavior
-for comparison with a future fix. The mock context records send attempts,
-not delivery to a closed session. Run the case with
+While A remains connected, it serves as the candidate for the third hash
+and as a fallback for both of B's hashes after timeout. If A disconnected,
+the delayed result can still enqueue it, but the request sweep discards
+the third hash and skips A on both retries. B's pending request keeps its
+owner and deadline in either case. Run the case with
 `cargo test --locked -p ckb-sync --lib relay_consumes_unknown_parents_after_disconnect`.
 
 `relay_ignores_late_response_from_previous_request_peer` exercises the real
@@ -428,8 +428,9 @@ the fixture's progress budget even if Relay still awaits a retry.
 C must request the exact hash from B, accept B's response, mark the hash
 known and clear the request queue entry. The fixture permits an early retry
 after A disconnects or a retry after the old deadline. The transaction is
-synthetic and the pool is closed, so the final marker only checks Relay
-bookkeeping. The two-node tests below cover pool verification.
+synthetic. C keeps the pool's submission queue open without starting the
+verifier, so the final marker covers submission and Relay bookkeeping.
+The two-node tests below cover pool verification.
 
 The default test and `make test-dst-p2p-traces` run four fixed cases. Each
 case runs twice in fresh processes and compares the recorded events.
@@ -479,7 +480,9 @@ transaction to the leader's pool, and checks the hash announcement, transaction
 request, reply, and verification in the follower's pool. This exercises real Relay
 handlers and transaction pools while the chain remains unchanged. A two-transaction
 variant checks that both hashes are announced, requested, returned and verified in
-the same batches. Only in simulation, the receiver's deduplicated hashes and the
+the same batches. The leader submits these two local transactions sequentially
+before the next Relay tick to keep their announcement order reproducible.
+Only in simulation, the receiver's deduplicated hashes and the
 sender's fetched reply transactions are ordered by hash; production's unspecified
 order remains unchanged. Fixed sorting covers one permissible ordering and does
 not test every possible production order. A batch-and-reconnect variant checks

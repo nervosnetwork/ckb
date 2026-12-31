@@ -456,12 +456,17 @@ fn observe(input: &Case) -> Observation {
             ..
         } => {
             assert!(reconnects <= 8 && (disconnect || reconnects == 0));
+            let (queued, retried) = if disconnect {
+                ("queue=2 requests=", "queue=0 requests=[]")
+            } else {
+                ("queue=3 requests=", "queue=2 requests=")
+            };
             (
                 seed,
                 &[
                     "queue=1 requests=",
-                    "queue=3 requests=",
-                    "queue=2 requests=",
+                    queued,
+                    retried,
                     "queue=0 requests=",
                     "queue drained",
                 ],
