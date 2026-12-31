@@ -39,6 +39,7 @@ minstant.workspace = true
 dashmap.workspace = true
 
 [dev-dependencies]
+ckb-async-runtime.workspace = true
 ckb-test-chain-utils.workspace = true
 ckb-dao-utils.workspace = true
 ckb-reward-calculator.workspace = true
